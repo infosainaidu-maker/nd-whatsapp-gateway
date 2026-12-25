@@ -44,16 +44,32 @@ def detect_available_browser() -> dict[str, Any]:
         ("chrome", Path(r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe")),
         ("msedge", Path(r"C:\Program Files\Microsoft\Edge\Application\msedge.exe")),
         ("msedge", Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe")),
+        ("chromium", Path("/usr/bin/chromium")),
+        ("chromium", Path("/usr/bin/chromium-browser")),
+        ("chrome", Path("/usr/bin/google-chrome")),
     ]
     found: list[dict[str, str]] = []
     for channel, path in candidates:
         if path.is_file() and not any(x["channel"] == channel for x in found):
             found.append({"channel": channel, "path": str(path)})
 
-    # Also check Playwright's bundled chromium cache
-    ms_pw = Path(os.environ.get("LOCALAPPDATA", "")) / "ms-playwright"
-    if ms_pw.is_dir() and any(ms_pw.glob("chromium-*")):
-        found.append({"channel": "chromium", "path": str(ms_pw)})
+    # Check Playwright's bundled chromium cache on both Windows & Linux/Docker
+    pw_dirs = [
+        os.environ.get("PLAYWRIGHT_BROWSERS_PATH", ""),
+        "/ms-playwright",
+        str(Path.home() / ".cache" / "ms-playwright"),
+    ]
+    if os.environ.get("LOCALAPPDATA"):
+        pw_dirs.append(str(Path(os.environ["LOCALAPPDATA"]) / "ms-playwright"))
+
+    for d in pw_dirs:
+        if not d:
+            continue
+        ms_pw = Path(d)
+        if ms_pw.is_dir() and any(ms_pw.glob("chromium-*")):
+            if not any(x["channel"] == "chromium" for x in found):
+                found.append({"channel": "chromium", "path": str(ms_pw)})
+            break
 
     return {
         "playwright_installed": playwright_ok,
