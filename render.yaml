@@ -1,0 +1,26 @@
+services:
+  - type: web
+    name: nd-whatsapp-gateway
+    runtime: docker
+    plan: starter
+    region: singapore
+    healthCheckPath: /api/health
+    autoDeploy: true
+    dockerfilePath: ./Dockerfile
+    envVars:
+      - key: ND_HOST
+        value: "0.0.0.0"
+      - key: ND_PORT
+        value: "8787"
+      - key: ND_DATA_DIR
+        value: /data
+      - key: ND_OPEN_BROWSER
+        value: "false"
+      - key: ND_NO_BROWSER
+        value: "1"
+      - key: ND_SESSION_TTL_HOURS
+        value: "8760"
+    disk:
+      name: nd-gateway-data
+      mountPath: /data
+      sizeGB: 5

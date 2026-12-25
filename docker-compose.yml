@@ -1,0 +1,18 @@
+services:
+  nd-whatsapp-gateway:
+    build: .
+    container_name: nd-whatsapp-gateway
+    restart: unless-stopped
+    ports:
+      - "8787:8787"
+    environment:
+      - ND_HOST=0.0.0.0
+      - ND_PORT=8787
+      - ND_DATA_DIR=/data
+      - ND_OPEN_BROWSER=false
+      - ND_NO_BROWSER=1
+      # Optional: set your public HTTPS domain
+      # - ND_PUBLIC_BASE_URL=https://whatsapp.yourdomain.com/api/v1
+    volumes:
+      - ./nd_gateway_data:/data
+    shm_size: "1gb"

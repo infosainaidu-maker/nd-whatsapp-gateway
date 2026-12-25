@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#0A1628" />
+  <title>ND WhatsApp Gateway | Naidu Digital</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <!-- Auth / First-Run Setup Gate -->
+  <div id="auth-screen" class="auth-screen hidden">
+    <div class="auth-card">
+      <div class="auth-brand">
+        <div class="brand-crest">ND</div>
+        <div>
+          <div class="brand-kicker">NAIDU DIGITAL</div>
+          <h1 class="auth-title">ND WhatsApp Gateway</h1>
+        </div>
+      </div>
+      <div id="auth-badge" class="pill pill-gold" style="margin-bottom:14px;">
+        No Meta Cloud API Credentials Required
+      </div>
+      <p id="auth-subtitle" class="muted" style="margin-bottom:20px;"></p>
+
+      <form id="auth-form" class="stack-md">
+        <div id="auth-fullname-wrap" class="field hidden">
+          <label for="auth-fullname">Full Name</label>
+          <input id="auth-fullname" type="text" placeholder="Naidu Digital Administrator" autocomplete="name" />
+        </div>
+        <div class="field">
+          <label for="auth-username">Username</label>
+          <input id="auth-username" type="text" required placeholder="admin" autocomplete="username" />
+        </div>
+        <div class="field">
+          <label for="auth-password">Password</label>
+          <input id="auth-password" type="password" required placeholder="Minimum 8 characters" autocomplete="current-password" />
+        </div>
+        <div id="auth-error" class="alert alert-danger hidden"></div>
+        <button id="auth-submit" type="submit" class="btn btn-gold btn-block">Continue</button>
+      </form>
+
+      <div class="auth-footnote">
+        Authorized WhatsApp Web QR prototype • Local PBKDF2-HMAC-SHA256 &amp; SHA-256 key hashing
+      </div>
+    </div>
+  </div>
+
+  <!-- Main Application Shell -->
+  <div id="app-shell" class="app-shell hidden">
+    <div id="sidebar-backdrop" class="sidebar-backdrop"></div>
+
+    <aside id="sidebar" class="sidebar" aria-label="Primary Navigation">
+      <div class="sidebar-brand">
+        <div class="brand-crest">ND</div>
+        <div class="brand-text">
+          <span class="brand-kicker">NAIDU DIGITAL</span>
+          <span class="brand-name">WhatsApp Gateway</span>
+        </div>
+        <button id="sidebar-close" class="icon-btn mobile-only" aria-label="Close navigation">&times;</button>
+      </div>
+
+      <div class="sidebar-status-card">
+        <div class="row-between">
+          <span class="sidebar-status-label">WhatsApp Link</span>
+          <span id="sidebar-wa-dot" class="status-dot dot-offline"></span>
+        </div>
+        <div id="sidebar-wa-text" class="sidebar-status-value">Disconnected</div>
+      </div>
+
+      <nav class="sidebar-nav" id="sidebar-nav">
+        <button class="nav-item active" data-view="dashboard">
+          <span class="nav-icon">&#9632;</span><span>Dashboard</span>
+        </button>
+        <button class="nav-item" data-view="connection">
+          <span class="nav-icon">&#9711;</span><span>WhatsApp Connection</span>
+        </button>
+        <button class="nav-item" data-view="keys">
+          <span class="nav-icon">&#9919;</span><span>API Key Management</span>
+        </button>
+        <button class="nav-item" data-view="applications">
+          <span class="nav-icon">&#9638;</span><span>Applications</span>
+        </button>
+        <button class="nav-item" data-view="messages">
+          <span class="nav-icon">&#9993;</span><span>Message Management</span>
+        </button>
+        <button class="nav-item" data-view="bulk">
+          <span class="nav-icon">&#128202;</span><span>Bulk Excel Send</span>
+        </button>
+        <button class="nav-item" data-view="formats">
+          <span class="nav-icon">&#128196;</span><span>Formats &amp; Invoice PDF</span>
+        </button>
+        <button class="nav-item" data-view="otp">
+          <span class="nav-icon">&#128274;</span><span>OTP Management</span>
+        </button>
+        <button class="nav-item" data-view="history">
+          <span class="nav-icon">&#9776;</span><span>Message History</span>
+        </button>
+        <button class="nav-item" data-view="docs">
+          <span class="nav-icon">&lt;/&gt;</span><span>API Documentation</span>
+        </button>
+        <button class="nav-item" data-view="settings">
+          <span class="nav-icon">&#9881;</span><span>Settings</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="user-chip">
+          <div id="user-avatar" class="user-avatar">A</div>
+          <div class="user-meta">
+            <div id="user-display-name" class="user-name">Administrator</div>
+            <div id="user-display-role" class="user-role">Gateway Admin</div>
+          </div>
+        </div>
+        <button id="logout-btn" class="btn btn-outline-light btn-sm btn-block">Sign Out</button>
+      </div>
+    </aside>
+
+    <div class="main-wrap">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button id="menu-toggle" class="icon-btn mobile-only" aria-label="Open navigation">&#9776;</button>
+          <div>
+            <h2 id="page-title" class="page-title">Dashboard</h2>
+            <div id="page-subtitle" class="page-subtitle">Real-time overview of ND WhatsApp Gateway</div>
+          </div>
+        </div>
+        <div class="topbar-right">
+          <span id="topbar-wa-pill" class="pill pill-neutral">WA: Disconnected</span>
+          <button id="topbar-refresh" class="btn btn-cream btn-sm" title="Refresh active view">&#8635; Refresh</button>
+        </div>
+      </header>
+
+      <main id="content" class="content" tabindex="-1"></main>
+    </div>
+  </div>
+
+  <!-- Modal Container -->
+  <div id="modal-root" class="modal-root hidden" role="dialog" aria-modal="true">
+    <div class="modal-backdrop" id="modal-backdrop"></div>
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h3 id="modal-title">Dialog</h3>
+        <button id="modal-close" class="icon-btn" aria-label="Close modal">&times;</button>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+      <div id="modal-footer" class="modal-footer"></div>
+    </div>
+  </div>
+
+  <!-- Toast Container -->
+  <div id="toast-root" class="toast-root" aria-live="polite"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

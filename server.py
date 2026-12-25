@@ -1,0 +1,1525 @@
+"""Multi-threaded HTTP server and REST API router for ND WhatsApp Gateway."""
+
+from __future__ import annotations
+
+import base64
+import csv
+import hmac
+import io
+import json
+import mimetypes
+import os
+import re
+import shutil
+import tempfile
+import threading
+import time
+import urllib.parse
+from datetime import datetime, timezone
+from http import cookies
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+from config import (
+    ADMIN_SESSION_TTL_HOURS,
+    ALLOW_CORS_ORIGINS,
+    APP_NAME,
+    APP_VERSION,
+    BRAND_NAME,
+    MAX_BODY_BYTES,
+    PUBLIC_BASE_URL,
+    STATIC_DIR,
+)
+from database import Database, utc_now_iso
+from doc_utils import generate_bulk_template_xlsx, generate_invoice_pdf, parse_bulk_file
+from security import (
+    SlidingWindowRateLimiter,
+    generate_api_key,
+    generate_otp_code,
+    generate_session_token,
+    hash_otp,
+    hash_password,
+    hash_token,
+    normalize_phone,
+    verify_otp_hash,
+    verify_password,
+)
+from whatsapp_service import WhatsAppWebService
+
+SESSION_COOKIE_NAME = "nd_wa_session"
+
+mimetypes.add_type("text/javascript", ".js")
+mimetypes.add_type("text/css", ".css")
+mimetypes.add_type("image/svg+xml", ".svg")
+
+
+class GatewayContext:
+    """Shared application services passed to request handlers."""
+
+    def __init__(self, db: Database, wa: WhatsAppWebService) -> None:
+        self.db = db
+        self.wa = wa
+        self.limiter = SlidingWindowRateLimiter()
+        self.started_at = time.monotonic()
+        self.started_at_iso = utc_now_iso()
+
+    def effective_base_url(self, headers: Any) -> str:
+        configured = (self.db.get_setting("gateway_base_url", "") or PUBLIC_BASE_URL).strip().rstrip("/")
+        if configured:
+            return configured
+        host = headers.get("Host", "localhost:8787")
+        proto = headers.get("X-Forwarded-Proto", "http")
+        return f"{proto}://{host}/api/v1"
+
+
+def _stage_clean_temp_file(filename: str, data: bytes) -> tuple[str, str]:
+    """Write attachment bytes using its REAL filename (no random tmp prefix)."""
+    tmp_dir = tempfile.mkdtemp(prefix="nd_doc_")
+    file_path = os.path.join(tmp_dir, filename)
+    with open(file_path, "wb") as f:
+        f.write(data)
+    return tmp_dir, file_path
+
+
+def _cleanup_temp_dir_later(tmp_dir: str, delay_seconds: float = 15.0) -> None:
+    """Delete staged temp directory after Chromium finishes uploading the file."""
+    def _rm() -> None:
+        time.sleep(delay_seconds)
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    threading.Thread(target=_rm, daemon=True).start()
+
+
+def make_handler(ctx: GatewayContext):
+    class GatewayHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        server_version = f"NDWhatsAppGateway/{APP_VERSION}"
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            # Suppress noisy stdout access logs; request_logs table stores API logs.
+            return
+
+        # ---------- Helpers ----------
+
+        def _client_ip(self) -> str:
+            fwd = self.headers.get("X-Forwarded-For", "")
+            if fwd:
+                return fwd.split(",")[0].strip()
+            return self.client_address[0] if self.client_address else ""
+
+        def _set_common_headers(self, is_api: bool = True) -> None:
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
+            if is_api:
+                self.send_header("Cache-Control", "no-store")
+                origin = self.headers.get("Origin")
+                if origin and (ALLOW_CORS_ORIGINS == "*" or origin in ALLOW_CORS_ORIGINS.split(",")):
+                    self.send_header("Access-Control-Allow-Origin", origin)
+                    self.send_header("Access-Control-Allow-Credentials", "true")
+                elif ALLOW_CORS_ORIGINS == "*":
+                    self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header(
+                    "Access-Control-Allow-Headers",
+                    "Content-Type, Authorization, X-API-Key",
+                )
+                self.send_header(
+                    "Access-Control-Allow-Methods",
+                    "GET, POST, PUT, DELETE, OPTIONS",
+                )
+
+        def _send_json(
+            self,
+            status_code: int,
+            payload: dict[str, Any],
+            extra_headers: dict[str, str] | None = None,
+        ) -> None:
+            raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(status_code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self._set_common_headers(is_api=True)
+            if extra_headers:
+                for k, v in extra_headers.items():
+                    self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _send_bytes(
+            self,
+            status_code: int,
+            data: bytes,
+            content_type: str,
+            filename: str | None = None,
+            is_api: bool = False,
+        ) -> None:
+            try:
+                self.send_response(status_code)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(data)))
+                self._set_common_headers(is_api=is_api)
+                if filename:
+                    self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+                self.end_headers()
+                self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                return
+
+        def _read_json(self) -> tuple[dict[str, Any] | None, str | None]:
+            try:
+                length = int(self.headers.get("Content-Length", "0") or "0")
+            except ValueError:
+                return None, "Invalid Content-Length header."
+            if length > MAX_BODY_BYTES:
+                return None, f"Payload too large (max {MAX_BODY_BYTES} bytes)."
+            if length <= 0:
+                return {}, None
+            raw = self.rfile.read(length)
+            try:
+                data = json.loads(raw.decode("utf-8"))
+                if not isinstance(data, dict):
+                    return None, "JSON body must be an object."
+                return data, None
+            except Exception:
+                return None, "Malformed JSON payload."
+
+        def _extract_session_token(self) -> str | None:
+            auth = self.headers.get("Authorization", "")
+            if auth.lower().startswith("bearer "):
+                tok = auth[7:].strip()
+                if tok and not tok.startswith("ndwhatsapp_") and not tok.startswith("ND_LIVE_"):
+                    return tok
+            cookie_hdr = self.headers.get("Cookie", "")
+            if cookie_hdr:
+                c = cookies.SimpleCookie()
+                try:
+                    c.load(cookie_hdr)
+                    if SESSION_COOKIE_NAME in c:
+                        return c[SESSION_COOKIE_NAME].value
+                except Exception:
+                    pass
+            return None
+
+        def _require_admin(self) -> dict[str, Any] | None:
+            token = self._extract_session_token()
+            if not token:
+                self._send_json(401, {"ok": False, "error": "unauthorized", "message": "Admin authentication required."})
+                return None
+            admin = ctx.db.get_session_admin(hash_token(token))
+            if not admin:
+                self._send_json(401, {"ok": False, "error": "session_expired", "message": "Admin session expired or invalid."})
+                return None
+            return admin
+
+        def _extract_api_key(self) -> str | None:
+            xkey = (self.headers.get("X-API-Key") or "").strip()
+            if xkey:
+                return xkey
+            auth = (self.headers.get("Authorization") or "").strip()
+            if auth.lower().startswith("bearer "):
+                return auth[7:].strip()
+            return None
+
+        def _authenticate_api_v1(self) -> tuple[dict[str, Any] | None, str | None, int]:
+            raw_key = self._extract_api_key()
+            if not raw_key:
+                return None, "missing_api_key", 401
+            rec = ctx.db.lookup_api_key_by_hash(hash_token(raw_key))
+            if not rec:
+                return None, "invalid_api_key", 401
+            if not rec["is_active"]:
+                return None, "api_key_revoked", 403
+            if not rec["app_is_active"]:
+                return None, "application_disabled", 403
+
+            allowed, remaining, retry_after = ctx.limiter.check(
+                f"key:{rec['id']}", int(rec["rate_limit_per_min"] or 60)
+            )
+            if not allowed:
+                return (
+                    {"retry_after": retry_after, "app_id": rec["app_id"], "id": rec["id"]},
+                    "rate_limit_exceeded",
+                    429,
+                )
+            rec["_rate_remaining"] = remaining
+            ctx.db.touch_api_key(rec["id"])
+            return rec, None, 200
+
+        # ---------- Routing ----------
+
+        def do_OPTIONS(self) -> None:  # noqa: N802
+            self.send_response(204)
+            self._set_common_headers(is_api=True)
+            self.end_headers()
+
+        def do_GET(self) -> None:  # noqa: N802
+            self._dispatch_request("GET")
+
+        def do_POST(self) -> None:  # noqa: N802
+            self._dispatch_request("POST")
+
+        def do_PUT(self) -> None:  # noqa: N802
+            self._dispatch_request("PUT")
+
+        def do_DELETE(self) -> None:  # noqa: N802
+            self._dispatch_request("DELETE")
+
+        def _dispatch_request(self, method: str) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path.rstrip("/") or "/"
+            query = urllib.parse.parse_qs(parsed.query)
+
+            if path == "/api/health" and method == "GET":
+                wa_s = ctx.wa.get_status(include_qr=False)
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "service": APP_NAME,
+                        "brand": BRAND_NAME,
+                        "version": APP_VERSION,
+                        "uptime_seconds": int(time.monotonic() - ctx.started_at),
+                        "whatsapp_status": wa_s["connection_status"],
+                        "meta_cloud_required": False,
+                    },
+                )
+                return
+
+            if path.startswith("/api/v1/"):
+                self._handle_api_v1(method, path, query)
+                return
+
+            if path.startswith("/api/admin/"):
+                self._handle_admin(method, path, query)
+                return
+
+            if path.startswith("/api/"):
+                self._send_json(404, {"ok": False, "error": "not_found", "message": "Endpoint not found."})
+                return
+
+            if method == "GET":
+                self._serve_static(path)
+                return
+
+            self._send_json(405, {"ok": False, "error": "method_not_allowed", "message": "Method not allowed."})
+
+        # ---------- External API v1 ----------
+
+        def _handle_api_v1(self, method: str, path: str, query: dict[str, list[str]]) -> None:
+            t0 = time.monotonic()
+            ip = self._client_ip()
+            key_rec, auth_err, auth_status = self._authenticate_api_v1()
+
+            def reply(status: int, body: dict[str, Any], error_code: str | None = None, extra_headers: dict[str, str] | None = None) -> None:
+                latency = int((time.monotonic() - t0) * 1000)
+                ctx.db.log_request(
+                    method=method,
+                    path=path,
+                    status_code=status,
+                    latency_ms=latency,
+                    ip_address=ip,
+                    app_id=key_rec.get("app_id") if isinstance(key_rec, dict) else None,
+                    api_key_id=key_rec.get("id") if isinstance(key_rec, dict) else None,
+                    error_code=error_code,
+                )
+                self._send_json(status, body, extra_headers=extra_headers)
+
+            if auth_err:
+                if auth_err == "rate_limit_exceeded" and isinstance(key_rec, dict):
+                    reply(
+                        429,
+                        {
+                            "ok": False,
+                            "error": auth_err,
+                            "message": "Rate limit exceeded. Retry shortly.",
+                            "retry_after_seconds": key_rec.get("retry_after", 30),
+                        },
+                        error_code=auth_err,
+                        extra_headers={"Retry-After": str(key_rec.get("retry_after", 30))},
+                    )
+                else:
+                    reply(
+                        auth_status,
+                        {
+                            "ok": False,
+                            "error": auth_err,
+                            "message": "Provide a valid active API key via 'Authorization: Bearer ndwhatsapp_...' or 'X-API-Key'.",
+                        },
+                        error_code=auth_err,
+                    )
+                return
+
+            assert key_rec is not None
+            app_id = key_rec["app_id"]
+            key_id = key_rec["id"]
+
+            if path == "/api/v1/account/status" and method == "GET":
+                wa_s = ctx.wa.get_status(include_qr=False)
+                reply(
+                    200,
+                    {
+                        "ok": True,
+                        "service": APP_NAME,
+                        "brand": BRAND_NAME,
+                        "provider": "whatsapp_web_qr",
+                        "unofficial_prototype": True,
+                        "meta_cloud_required": False,
+                        "connection_status": wa_s["connection_status"],
+                        "session_status": wa_s["session_status"],
+                        "reconnection_status": wa_s["reconnection_status"],
+                        "connected": wa_s["connection_status"] == "connected",
+                        "connected_at": wa_s["connected_at"],
+                        "browser_channel": wa_s["browser_channel"],
+                        "last_error": wa_s["last_error"],
+                        "application": {
+                            "id": app_id,
+                            "name": key_rec["app_name"],
+                            "daily_limit": key_rec["daily_limit"],
+                            "rate_limit_per_min": key_rec["rate_limit_per_min"],
+                        },
+                        "api_key": {
+                            "id": key_id,
+                            "prefix": key_rec["key_prefix"],
+                            "last4": key_rec["key_last4"],
+                        },
+                        "unofficial_notice": wa_s["unofficial_notice"],
+                    },
+                )
+                return
+
+            if path == "/api/v1/usage" and method == "GET":
+                summary = ctx.db.get_usage_summary(app_id=app_id, api_key_id=key_id)
+                app_summary = ctx.db.get_usage_summary(app_id=app_id)
+                daily_limit = int(key_rec["daily_limit"] or 1000)
+                used_today = int(app_summary["messages_today"])
+                reply(
+                    200,
+                    {
+                        "ok": True,
+                        "application": {
+                            "id": app_id,
+                            "name": key_rec["app_name"],
+                        },
+                        "limits": {
+                            "daily_limit": daily_limit,
+                            "messages_today": used_today,
+                            "remaining_today": max(0, daily_limit - used_today),
+                            "rate_limit_per_min": int(key_rec["rate_limit_per_min"] or 60),
+                            "rate_remaining_this_minute": key_rec.get("_rate_remaining", 0),
+                        },
+                        "api_key_usage": summary,
+                        "application_usage": app_summary,
+                    },
+                )
+                return
+
+            if path == "/api/v1/messages/send" and method == "POST":
+                data, err = self._read_json()
+                if err or data is None:
+                    reply(400, {"ok": False, "error": "invalid_json", "message": err}, error_code="invalid_json")
+                    return
+                to_digits, phone_err = normalize_phone(str(data.get("to", "")))
+                if phone_err or not to_digits:
+                    reply(400, {"ok": False, "error": "invalid_phone", "message": phone_err}, error_code="invalid_phone")
+                    return
+                message = str(data.get("message", "")).strip()
+                if not message:
+                    reply(400, {"ok": False, "error": "empty_message", "message": "Field 'message' is required."}, error_code="empty_message")
+                    return
+                if len(message) > 4096:
+                    reply(400, {"ok": False, "error": "message_too_long", "message": "Message exceeds 4096 characters."}, error_code="message_too_long")
+                    return
+                ref_id = str(data.get("reference_id", "")).strip() or None
+
+                # Check daily limit
+                daily_limit = int(key_rec["daily_limit"] or 1000)
+                if ctx.db.count_messages_today(app_id) >= daily_limit:
+                    ctx.db.record_message(
+                        recipient=f"+{to_digits}",
+                        body=message,
+                        status="failed",
+                        kind="text",
+                        app_id=app_id,
+                        api_key_id=key_id,
+                        reference_id=ref_id,
+                        error_message="Daily application message limit exceeded.",
+                    )
+                    reply(429, {"ok": False, "error": "daily_limit_exceeded", "message": "Daily message quota reached for this application."}, error_code="daily_limit_exceeded")
+                    return
+
+                send_res = ctx.wa.send_message(to_digits, message)
+                if send_res.get("ok"):
+                    msg_rec = ctx.db.record_message(
+                        recipient=f"+{to_digits}",
+                        body=message,
+                        status="sent",
+                        kind="text",
+                        app_id=app_id,
+                        api_key_id=key_id,
+                        reference_id=ref_id,
+                        sent_at=send_res.get("sent_at"),
+                    )
+                    reply(
+                        200,
+                        {
+                            "ok": True,
+                            "message_id": msg_rec["id"],
+                            "to": msg_rec["recipient"],
+                            "status": "sent",
+                            "sent_at": msg_rec["sent_at"],
+                            "reference_id": ref_id,
+                            "provider": "whatsapp_web_qr",
+                        },
+                    )
+                else:
+                    err_code = send_res.get("error_code", "send_failed")
+                    err_msg = send_res.get("error", "Message delivery failed.")
+                    msg_rec = ctx.db.record_message(
+                        recipient=f"+{to_digits}",
+                        body=message,
+                        status="failed",
+                        kind="text",
+                        app_id=app_id,
+                        api_key_id=key_id,
+                        reference_id=ref_id,
+                        error_message=err_msg,
+                    )
+                    http_status = 503 if err_code in ("whatsapp_not_connected", "browser_closed") else 502
+                    reply(
+                        http_status,
+                        {
+                            "ok": False,
+                            "error": err_code,
+                            "message": err_msg,
+                            "message_id": msg_rec["id"],
+                            "status": "failed",
+                        },
+                        error_code=err_code,
+                    )
+                return
+
+            if path == "/api/v1/otp/send" and method == "POST":
+                data, err = self._read_json()
+                if err or data is None:
+                    reply(400, {"ok": False, "error": "invalid_json", "message": err}, error_code="invalid_json")
+                    return
+                status_code, payload, err_code = self._process_otp_send(
+                    data=data, app_id=app_id, api_key_id=key_id, daily_limit=int(key_rec["daily_limit"] or 1000)
+                )
+                reply(status_code, payload, error_code=err_code)
+                return
+
+            if path == "/api/v1/otp/verify" and method == "POST":
+                data, err = self._read_json()
+                if err or data is None:
+                    reply(400, {"ok": False, "error": "invalid_json", "message": err}, error_code="invalid_json")
+                    return
+                status_code, payload, err_code = self._process_otp_verify(data=data)
+                reply(status_code, payload, error_code=err_code)
+                return
+
+            if path == "/api/v1/documents/send" and method == "POST":
+                data, err = self._read_json()
+                if err or data is None:
+                    reply(400, {"ok": False, "error": "invalid_json", "message": err}, error_code="invalid_json")
+                    return
+                to_digits, phone_err = normalize_phone(str(data.get("to", "")))
+                if phone_err or not to_digits:
+                    reply(400, {"ok": False, "error": "invalid_phone", "message": phone_err}, error_code="invalid_phone")
+                    return
+                caption = str(data.get("caption") or data.get("message") or "").strip()
+                filename = str(data.get("filename", "document.pdf")).strip() or "document.pdf"
+                pdf_bytes: bytes | None = None
+                if data.get("invoice") and isinstance(data["invoice"], dict):
+                    profile_id = str(data.get("profile_id", "")).strip()
+                    saved_profile = ctx.db.get_business_profile(profile_id) if profile_id else {}
+                    inline_profile = data.get("business") if isinstance(data.get("business"), dict) else {}
+                    profile = {**(saved_profile or {}), **inline_profile}
+                    if not profile.get("business_name") and data["invoice"].get("business_name"):
+                        profile["business_name"] = data["invoice"]["business_name"]
+                    if not profile.get("category") and data["invoice"].get("category"):
+                        profile["category"] = data["invoice"]["category"]
+                    pdf_bytes, gen_name = generate_invoice_pdf(profile, data["invoice"])
+                    if not data.get("filename"):
+                        filename = gen_name
+                    if not caption:
+                        bname = profile.get("business_name") or BRAND_NAME
+                        ty = data["invoice"].get("thank_you_message") or profile.get("thank_you_note") or ""
+                        default_msg = profile.get("default_template") or ""
+                        caption = default_msg or (f"Invoice {filename} from {bname}" + (f" - {ty}" if ty else ""))
+                elif data.get("file_base64"):
+                    try:
+                        b64_str = str(data["file_base64"]).split(",")[-1]
+                        pdf_bytes = base64.b64decode(b64_str)
+                    except Exception:
+                        reply(400, {"ok": False, "error": "invalid_base64", "message": "Invalid base64 document payload."}, error_code="invalid_base64")
+                        return
+                else:
+                    reply(400, {"ok": False, "error": "missing_document", "message": "Provide 'file_base64' or 'invoice' object."}, error_code="missing_document")
+                    return
+
+                safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", filename)
+                if not safe_name.lower().endswith((".pdf", ".png", ".jpg", ".jpeg", ".xlsx", ".csv", ".txt", ".docx")):
+                    safe_name += ".pdf"
+
+                daily_limit = int(key_rec["daily_limit"] or 1000)
+                if ctx.db.count_messages_today(app_id) >= daily_limit:
+                    reply(429, {"ok": False, "error": "daily_limit_exceeded", "message": "Daily quota reached for this application."}, error_code="daily_limit_exceeded")
+                    return
+
+                tmp_dir, tmp_path = _stage_clean_temp_file(safe_name, pdf_bytes)
+                try:
+                    send_res = ctx.wa.send_document(to_digits, tmp_path, caption=caption, filename=safe_name)
+                finally:
+                    _cleanup_temp_dir_later(tmp_dir, delay_seconds=15.0 if send_res.get("ok") else 3.0) if "send_res" in locals() else _cleanup_temp_dir_later(tmp_dir, delay_seconds=3.0)
+
+                if send_res.get("ok"):
+                    msg_rec = ctx.db.record_message(
+                        recipient=f"+{to_digits}",
+                        body=f"[Document: {safe_name}] {caption}".strip(),
+                        status="sent",
+                        kind="document",
+                        app_id=app_id,
+                        api_key_id=key_id,
+                        reference_id=str(data.get("reference_id", "")).strip() or safe_name,
+                        sent_at=send_res.get("sent_at"),
+                    )
+                    reply(200, {"ok": True, "message_id": msg_rec["id"], "to": msg_rec["recipient"], "filename": safe_name, "status": "sent", "sent_at": msg_rec["sent_at"]})
+                else:
+                    err_code = send_res.get("error_code", "document_send_failed")
+                    err_msg = send_res.get("error", "Document delivery failed.")
+                    msg_rec = ctx.db.record_message(
+                        recipient=f"+{to_digits}",
+                        body=f"[Document: {safe_name}] {caption}".strip(),
+                        status="failed",
+                        kind="document",
+                        app_id=app_id,
+                        api_key_id=key_id,
+                        reference_id=str(data.get("reference_id", "")).strip() or safe_name,
+                        error_message=err_msg,
+                    )
+                    http_status = 503 if err_code in ("whatsapp_not_connected", "browser_closed") else 502
+                    reply(http_status, {"ok": False, "error": err_code, "message": err_msg, "message_id": msg_rec["id"], "status": "failed"}, error_code=err_code)
+                return
+
+            reply(404, {"ok": False, "error": "not_found", "message": "API v1 endpoint not found."}, error_code="not_found")
+
+        # ---------- Shared OTP Logic ----------
+
+        def _process_otp_send(
+            self,
+            data: dict[str, Any],
+            app_id: str | None,
+            api_key_id: str | None,
+            daily_limit: int = 1000,
+        ) -> tuple[int, dict[str, Any], str | None]:
+            to_digits, phone_err = normalize_phone(str(data.get("to", "")))
+            if phone_err or not to_digits:
+                return 400, {"ok": False, "error": "invalid_phone", "message": phone_err}, "invalid_phone"
+
+            if app_id and ctx.db.count_messages_today(app_id) >= daily_limit:
+                return (
+                    429,
+                    {"ok": False, "error": "daily_limit_exceeded", "message": "Daily quota reached for this application."},
+                    "daily_limit_exceeded",
+                )
+
+            purpose = str(data.get("purpose", "verification")).strip()[:64] or "verification"
+            default_len = int(ctx.db.get_setting("otp_default_length", "6") or 6)
+            default_ttl = int(ctx.db.get_setting("otp_default_ttl_seconds", "300") or 300)
+            max_attempts = int(ctx.db.get_setting("otp_max_attempts", "5") or 5)
+
+            try:
+                length = max(4, min(8, int(data.get("length", default_len))))
+                ttl_seconds = max(30, min(3600, int(data.get("ttl_seconds", default_ttl))))
+            except (TypeError, ValueError):
+                return 400, {"ok": False, "error": "invalid_parameter", "message": "length and ttl_seconds must be integers."}, "invalid_parameter"
+
+            code = generate_otp_code(length)
+            code_hash, code_salt = hash_otp(code)
+            template = str(data.get("template") or ctx.db.get_setting("otp_default_template", ""))
+            if not template or "{code}" not in template:
+                template = "Your {brand} verification code is {code}. It expires in {minutes} minutes. Do not share this code."
+
+            minutes = max(1, round(ttl_seconds / 60))
+            body = (
+                template.replace("{brand}", BRAND_NAME)
+                .replace("{code}", code)
+                .replace("{minutes}", str(minutes))
+                .replace("{purpose}", purpose)
+            )
+            masked_body = body.replace(code, "*" * length)
+
+            send_res = ctx.wa.send_message(to_digits, body)
+            if send_res.get("ok"):
+                msg_rec = ctx.db.record_message(
+                    recipient=f"+{to_digits}",
+                    body=masked_body,
+                    status="sent",
+                    kind="otp",
+                    app_id=app_id,
+                    api_key_id=api_key_id,
+                    reference_id=f"otp:{purpose}",
+                    sent_at=send_res.get("sent_at"),
+                )
+                otp_rec = ctx.db.create_otp(
+                    recipient=f"+{to_digits}",
+                    purpose=purpose,
+                    code_hash=code_hash,
+                    code_salt=code_salt,
+                    code_length=length,
+                    ttl_seconds=ttl_seconds,
+                    max_attempts=max_attempts,
+                    status="sent",
+                    app_id=app_id,
+                    api_key_id=api_key_id,
+                    message_id=msg_rec["id"],
+                )
+                return (
+                    200,
+                    {
+                        "ok": True,
+                        "otp_id": otp_rec["id"],
+                        "message_id": msg_rec["id"],
+                        "to": otp_rec["recipient"],
+                        "purpose": purpose,
+                        "status": "sent",
+                        "expires_at": otp_rec["expires_at"],
+                        "max_attempts": otp_rec["max_attempts"],
+                    },
+                    None,
+                )
+
+            err_code = send_res.get("error_code", "send_failed")
+            err_msg = send_res.get("error", "OTP delivery failed.")
+            msg_rec = ctx.db.record_message(
+                recipient=f"+{to_digits}",
+                body=masked_body,
+                status="failed",
+                kind="otp",
+                app_id=app_id,
+                api_key_id=api_key_id,
+                reference_id=f"otp:{purpose}",
+                error_message=err_msg,
+            )
+            otp_rec = ctx.db.create_otp(
+                recipient=f"+{to_digits}",
+                purpose=purpose,
+                code_hash=code_hash,
+                code_salt=code_salt,
+                code_length=length,
+                ttl_seconds=ttl_seconds,
+                max_attempts=max_attempts,
+                status="delivery_failed",
+                app_id=app_id,
+                api_key_id=api_key_id,
+                message_id=msg_rec["id"],
+            )
+            http_status = 503 if err_code in ("whatsapp_not_connected", "browser_closed") else 502
+            return (
+                http_status,
+                {
+                    "ok": False,
+                    "error": err_code,
+                    "message": err_msg,
+                    "otp_id": otp_rec["id"],
+                    "message_id": msg_rec["id"],
+                    "status": "delivery_failed",
+                },
+                err_code,
+            )
+
+        def _process_otp_verify(self, data: dict[str, Any]) -> tuple[int, dict[str, Any], str | None]:
+            code = str(data.get("code", "")).strip()
+            if not code or not code.isdigit():
+                return 400, {"ok": False, "error": "invalid_code", "message": "Numeric 'code' is required."}, "invalid_code"
+
+            otp_id = str(data.get("otp_id", "")).strip() or None
+            purpose = str(data.get("purpose", "")).strip() or None
+            recipient = None
+            if data.get("to"):
+                to_digits, phone_err = normalize_phone(str(data.get("to", "")))
+                if phone_err:
+                    return 400, {"ok": False, "error": "invalid_phone", "message": phone_err}, "invalid_phone"
+                recipient = f"+{to_digits}"
+
+            if not otp_id and not recipient:
+                return 400, {"ok": False, "error": "missing_identifier", "message": "Provide 'otp_id' or 'to'."}, "missing_identifier"
+
+            rec = ctx.db.get_otp_for_verify(otp_id=otp_id, recipient=recipient, purpose=purpose)
+            if not rec:
+                return 404, {"ok": False, "error": "otp_not_found", "message": "No matching OTP record found."}, "otp_not_found"
+
+            if rec["status"] == "delivery_failed":
+                return 400, {"ok": False, "error": "otp_not_delivered", "message": "This OTP failed delivery and cannot be verified."}, "otp_not_delivered"
+            if rec["status"] == "verified":
+                return 409, {"ok": False, "error": "otp_already_used", "message": "This OTP has already been verified."}, "otp_already_used"
+
+            now_iso = utc_now_iso()
+            if rec["expires_at"] <= now_iso:
+                ctx.db.update_otp(rec["id"], status="expired")
+                return 410, {"ok": False, "error": "otp_expired", "message": "This OTP has expired."}, "otp_expired"
+
+            attempts = int(rec["attempts"])
+            max_attempts = int(rec["max_attempts"])
+            if attempts >= max_attempts:
+                ctx.db.update_otp(rec["id"], status="locked")
+                return 429, {"ok": False, "error": "otp_max_attempts", "message": "Maximum verification attempts exceeded."}, "otp_max_attempts"
+
+            if verify_otp_hash(code, rec["code_salt"], rec["code_hash"]):
+                ctx.db.update_otp(rec["id"], status="verified", verified_at=now_iso, attempts=attempts + 1)
+                return (
+                    200,
+                    {
+                        "ok": True,
+                        "verified": True,
+                        "otp_id": rec["id"],
+                        "to": rec["recipient"],
+                        "purpose": rec["purpose"],
+                        "verified_at": now_iso,
+                    },
+                    None,
+                )
+
+            new_attempts = attempts + 1
+            new_status = "locked" if new_attempts >= max_attempts else rec["status"]
+            ctx.db.update_otp(rec["id"], attempts=new_attempts, status=new_status)
+            return (
+                400,
+                {
+                    "ok": False,
+                    "verified": False,
+                    "error": "otp_mismatch",
+                    "message": "Invalid OTP code.",
+                    "attempts_remaining": max(0, max_attempts - new_attempts),
+                },
+                "otp_mismatch",
+            )
+
+        # ---------- Admin Dashboard API ----------
+
+        def _handle_admin(self, method: str, path: str, query: dict[str, list[str]]) -> None:
+            # Public Auth Endpoints
+            if path == "/api/admin/auth/state" and method == "GET":
+                ctx.db.purge_expired_sessions()
+                has_admin = ctx.db.has_admin()
+                token = self._extract_session_token()
+                admin = ctx.db.get_session_admin(hash_token(token)) if token else None
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "needs_setup": not has_admin,
+                        "authenticated": admin is not None,
+                        "admin": admin,
+                        "brand": BRAND_NAME,
+                        "app_name": APP_NAME,
+                        "version": APP_VERSION,
+                        "meta_cloud_required": False,
+                    },
+                )
+                return
+
+            if path == "/api/admin/auth/setup" and method == "POST":
+                if ctx.db.has_admin():
+                    self._send_json(403, {"ok": False, "error": "already_initialized", "message": "Admin account already exists. Please log in."})
+                    return
+                data, err = self._read_json()
+                if err or data is None:
+                    self._send_json(400, {"ok": False, "error": "invalid_json", "message": err})
+                    return
+                username = str(data.get("username", "")).strip()
+                full_name = str(data.get("full_name", "Administrator")).strip()
+                password = str(data.get("password", ""))
+                if len(username) < 3:
+                    self._send_json(400, {"ok": False, "error": "invalid_username", "message": "Username must be at least 3 characters."})
+                    return
+                if len(password) < 8:
+                    self._send_json(400, {"ok": False, "error": "weak_password", "message": "Password must be at least 8 characters."})
+                    return
+                admin = ctx.db.create_admin(username, full_name, hash_password(password))
+                raw_tok, tok_hash = generate_session_token()
+                ctx.db.create_session(admin["id"], tok_hash, ADMIN_SESSION_TTL_HOURS, self._client_ip(), self.headers.get("User-Agent", ""))
+                cookie = f"{SESSION_COOKIE_NAME}={raw_tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age={ADMIN_SESSION_TTL_HOURS * 3600}"
+                self._send_json(
+                    201,
+                    {"ok": True, "admin": admin, "token": raw_tok},
+                    extra_headers={"Set-Cookie": cookie},
+                )
+                return
+
+            if path == "/api/admin/auth/login" and method == "POST":
+                data, err = self._read_json()
+                if err or data is None:
+                    self._send_json(400, {"ok": False, "error": "invalid_json", "message": err})
+                    return
+                username = str(data.get("username", "")).strip()
+                password = str(data.get("password", ""))
+                admin = ctx.db.get_admin_by_username(username)
+                if not admin or not verify_password(password, admin["password_hash"]):
+                    self._send_json(401, {"ok": False, "error": "invalid_credentials", "message": "Invalid username or password."})
+                    return
+                ctx.db.update_admin_login(admin["id"])
+                raw_tok, tok_hash = generate_session_token()
+                ctx.db.create_session(admin["id"], tok_hash, ADMIN_SESSION_TTL_HOURS, self._client_ip(), self.headers.get("User-Agent", ""))
+                safe_admin = {
+                    "id": admin["id"],
+                    "username": admin["username"],
+                    "full_name": admin["full_name"],
+                    "last_login_at": utc_now_iso(),
+                }
+                cookie = f"{SESSION_COOKIE_NAME}={raw_tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age={ADMIN_SESSION_TTL_HOURS * 3600}"
+                self._send_json(
+                    200,
+                    {"ok": True, "admin": safe_admin, "token": raw_tok},
+                    extra_headers={"Set-Cookie": cookie},
+                )
+                return
+
+            if path == "/api/admin/auth/logout" and method == "POST":
+                tok = self._extract_session_token()
+                if tok:
+                    ctx.db.delete_session(hash_token(tok))
+                cookie = f"{SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
+                self._send_json(200, {"ok": True}, extra_headers={"Set-Cookie": cookie})
+                return
+
+            # All routes below require admin session
+            admin = self._require_admin()
+            if not admin:
+                return
+
+            if path == "/api/admin/auth/change-password" and method == "POST":
+                data, err = self._read_json()
+                if err or data is None:
+                    self._send_json(400, {"ok": False, "error": "invalid_json", "message": err})
+                    return
+                current = str(data.get("current_password", ""))
+                new_pw = str(data.get("new_password", ""))
+                rec = ctx.db.get_admin_by_username(admin["username"])
+                if not rec or not verify_password(current, rec["password_hash"]):
+                    self._send_json(400, {"ok": False, "error": "invalid_password", "message": "Current password is incorrect."})
+                    return
+                if len(new_pw) < 8:
+                    self._send_json(400, {"ok": False, "error": "weak_password", "message": "New password must be at least 8 characters."})
+                    return
+                ctx.db.update_admin_password(admin["id"], hash_password(new_pw))
+                self._send_json(200, {"ok": True, "message": "Password updated successfully."})
+                return
+
+            if path == "/api/admin/dashboard" and method == "GET":
+                usage = ctx.db.get_usage_summary()
+                wa_s = ctx.wa.get_status(include_qr=False)
+                msgs, _ = ctx.db.list_messages(limit=8)
+                logs = ctx.db.list_logs(limit=10)
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "usage": usage,
+                        "whatsapp": wa_s,
+                        "recent_messages": msgs,
+                        "recent_logs": logs,
+                        "base_url": ctx.effective_base_url(self.headers),
+                        "uptime_seconds": int(time.monotonic() - ctx.started_at),
+                    },
+                )
+                return
+
+            # WhatsApp Connection
+            if path == "/api/admin/whatsapp/status" and method == "GET":
+                self._send_json(200, {"ok": True, "whatsapp": ctx.wa.get_status(include_qr=True)})
+                return
+
+            if path == "/api/admin/whatsapp/connect" and method == "POST":
+                st = ctx.wa.connect()
+                self._send_json(200, {"ok": True, "whatsapp": st})
+                return
+
+            if path == "/api/admin/whatsapp/disconnect" and method == "POST":
+                data, _ = self._read_json()
+                clear_session = bool((data or {}).get("clear_session", False))
+                st = ctx.wa.disconnect(clear_session=clear_session)
+                self._send_json(200, {"ok": True, "whatsapp": st})
+                return
+
+            if path == "/api/admin/whatsapp/heal" and method == "POST":
+                st = ctx.wa.heal_session()
+                self._send_json(200, {"ok": True, "whatsapp": st, "message": "Auto-Solver ran session recovery."})
+                return
+
+            if path == "/api/admin/whatsapp/preview" and method == "GET":
+                png = ctx.wa.get_live_preview_png()
+                if not png:
+                    self._send_json(503, {"ok": False, "error": "preview_unavailable", "message": "Browser session is not active. Click Connect WhatsApp first."})
+                    return
+                self._send_bytes(200, png, "image/png", is_api=True)
+                return
+
+            if path == "/api/admin/whatsapp/pairing-code" and method == "POST":
+                data, err = self._read_json()
+                if err or data is None:
+                    self._send_json(400, {"ok": False, "error": "invalid_json", "message": err})
+                    return
+                to_digits, phone_err = normalize_phone(str(data.get("phone", "")))
+                if phone_err or not to_digits:
+                    self._send_json(400, {"ok": False, "error": "invalid_phone", "message": phone_err})
+                    return
+                res = ctx.wa.request_pairing_code(to_digits)
+                self._send_json(200 if res.get("ok") else 400, res)
+                return
+
+            # Applications
+            if path == "/api/admin/applications" and method == "GET":
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "applications": ctx.db.list_applications(),
+                        "base_url": ctx.effective_base_url(self.headers),
+                    },
+                )
+                return
+
+            if path == "/api/admin/applications" and method == "POST":
+                data, err = self._read_json()
+                if err or data is None:
+                    self._send_json(400, {"ok": False, "error": "invalid_json", "message": err})
+                    return
+                name = str(data.get("name", "")).strip()
+                if not name:
+                    self._send_json(400, {"ok": False, "error": "missing_name", "message": "Application name is required."})
+                    return
+                try:
+                    app = ctx.db.create_application(
+                        name=name,
+                        description=str(data.get("description", "")),
+                        environment=str(data.get("environment", "production")),
+                        webhook_url=str(data.get("webhook_url", "")),
+                        daily_limit=int(data.get("daily_limit", ctx.db.get_setting("default_daily_limit", "1000"))),
+                        rate_limit_per_min=int(data.get("rate_limit_per_min", ctx.db.get_setting("default_rate_limit_per_min", "60"))),
+                    )
+                    self._send_json(201, {"ok": True, "application": app})
+                except Exception as exc:
+                    self._send_json(409, {"ok": False, "error": "duplicate_or_invalid", "message": str(exc)})
+                return
+
+            m_app = re.match(r"^/api/admin/applications/([^/]+)$", path)
+            if m_app:
+                app_id = m_app.group(1)
+                if method == "PUT":
+                    data, err = self._read_json()
+                    if err or data is None:
+                        self._send_json(400, {"ok": False, "error": "invalid_json", "message": err})
+                        return
+                    try:
+                        updated = ctx.db.update_application(app_id, data)
+                        if not updated:
+                            self._send_json(404, {"ok": False, "error": "not_found", "message": "Application not found."})
+                            return
+                        self._send_json(200, {"ok": True, "application": updated})
+                    except Exception as exc:
+                        self._send_json(400, {"ok": False, "error": "update_failed", "message": str(exc)})
+                    return
+                if method == "DELETE":
+                    ok = ctx.db.delete_application(app_id)
+                    self._send_json(200 if ok else 404, {"ok": ok})
+                    return
+
+            # API Keys
+            if path == "/api/admin/keys" and method == "GET":
+                app_id = (query.get("app_id") or [""])[0].strip() or None
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "keys": ctx.db.list_api_keys(app_id=app_id),
+                        "base_url": ctx.effective_base_url(self.headers),
+                    },
+                )
+                return
+
+            if path == "/api/admin/keys" and method == "POST":
+                data, err = self._read_json()
+                if err or data is None:
+                    self._send_json(400, {"ok": False, "error": "invalid_json", "message": err})
+                    return
+                app_id = str(data.get("app_id", "")).strip()
+                name = str(data.get("name", "")).strip() or "Primary API Key"
+                if not ctx.db.get_application(app_id):
+                    self._send_json(404, {"ok": False, "error": "app_not_found", "message": "Selected application does not exist."})
+                    return
+                full_key, key_hash, key_prefix, last4 = generate_api_key()
+                rec = ctx.db.create_api_key(app_id=app_id, name=name, key_prefix=key_prefix, key_last4=last4, key_hash=key_hash)
+                self._send_json(
+                    201,
+                    {
+                        "ok": True,
+                        "key": rec,
+                        "plain_api_key": full_key,
+                        "warning": "Copy this API key now. For security, it is stored hashed and will not be shown again.",
+                        "base_url": ctx.effective_base_url(self.headers),
+                    },
+                )
+                return
+
+            m_revoke = re.match(r"^/api/admin/keys/([^/]+)/revoke$", path)
+            if m_revoke and method == "POST":
+                ok = ctx.db.revoke_api_key(m_revoke.group(1))
+                self._send_json(200 if ok else 404, {"ok": ok, "message": "API key closed/revoked." if ok else "Key not found or already closed."})
+                return
+
+            m_reactivate = re.match(r"^/api/admin/keys/([^/]+)/reactivate$", path)
+            if m_reactivate and method == "POST":
+                ok = ctx.db.reactivate_api_key(m_reactivate.group(1))
+                self._send_json(200 if ok else 404, {"ok": ok, "message": "API key re-opened and active." if ok else "Key not found."})
+                return
+
+            m_key = re.match(r"^/api/admin/keys/([^/]+)$", path)
+            if m_key:
+                key_id = m_key.group(1)
+                if method == "PUT":
+                    data, err = self._read_json()
+                    if err or data is None:
+                        self._send_json(400, {"ok": False, "error": "invalid_json", "message": err})
+                        return
+                    updated = ctx.db.update_api_key(
+                        key_id,
+                        name=data.get("name"),
+                        is_active=data.get("is_active") if "is_active" in data else None,
+                    )
+                    if not updated:
+                        self._send_json(404, {"ok": False, "error": "not_found", "message": "API key not found."})
+                        return
+                    self._send_json(200, {"ok": True, "key": updated})
+                    return
+                if method == "DELETE":
+                    ok = ctx.db.delete_api_key(key_id)
+                    self._send_json(200 if ok else 404, {"ok": ok})
+                    return
+
+            # Bulk Messaging (Excel / CSV: From | To [supports dual] | Content)
+            if path == "/api/admin/bulk/template" and method == "GET":
+                xlsx_bytes = generate_bulk_template_xlsx()
+                self._send_bytes(
+                    200,
+                    xlsx_bytes,
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    filename="ND_Bulk_Message_Template.xlsx",
+                    is_api=True,
+                )
+                return
+
+            if path == "/api/admin/bulk/parse" and method == "POST":
+                data, err = self._read_json()
+                if err or data is None:
+                    self._send_json(400, {"ok": False, "error": "invalid_json", "message": err})
+                    return
+                filename = str(data.get("filename", "bulk.xlsx"))
+                b64 = str(data.get("file_base64", "")).split(",")[-1]
+                if not b64:
+                    self._send_json(400, {"ok": False, "error": "missing_file", "message": "Upload an .xlsx or .csv file."})
+                    return
+                try:
+                    raw = base64.b64decode(b64)
+                    parsed = parse_bulk_file(filename, raw)
+                    self._send_json(200, {"ok": True, "parsed": parsed})
+                except Exception as exc:
+                    self._send_json(400, {"ok": False, "error": "parse_failed", "message": str(exc)})
+                return
+
+            if path == "/api/admin/bulk/send" and method == "POST":
+                data, err = self._read_json()
+                if err or data is None:
+                    self._send_json(400, {"ok": False, "error": "invalid_json", "message": err})
+                    return
+                items = data.get("items") or []
+                app_id = str(data.get("app_id", "")).strip() or None
+                if not isinstance(items, list) or not items:
+                    self._send_json(400, {"ok": False, "error": "empty_items", "message": "No valid recipients to send."})
+                    return
+                results: list[dict[str, Any]] = []
+                sent_cnt = 0
+                fail_cnt = 0
+                for item in items[:200]:
+                    to_digits, phone_err = normalize_phone(str(item.get("to", "")))
+                    content = str(item.get("content", "")).strip()
+                    sender_label = str(item.get("from", "")).strip()
+                    if phone_err or not to_digits or not content:
+                        fail_cnt += 1
+                        err_msg = phone_err or "Message content is empty."
+                        results.append({"to": item.get("to", ""), "from": sender_label, "status": "failed", "error": err_msg})
+                        continue
+                    send_res = ctx.wa.send_message(to_digits, content)
+                    if send_res.get("ok"):
+                        sent_cnt += 1
+                        rec = ctx.db.record_message(
+                            recipient=f"+{to_digits}",
+                            body=content,
+                            status="sent",
+                            kind="bulk",
+                            app_id=app_id,
+                            reference_id=f"bulk:{sender_label}" if sender_label else "bulk",
+                            sent_at=send_res.get("sent_at"),
+                        )
+                        results.append({"to": f"+{to_digits}", "from": sender_label, "status": "sent", "message_id": rec["id"]})
+                    else:
+                        fail_cnt += 1
+                        err_msg = send_res.get("error", "Delivery failed.")
+                        rec = ctx.db.record_message(
+                            recipient=f"+{to_digits}",
+                            body=content,
+                            status="failed",
+                            kind="bulk",
+                            app_id=app_id,
+                            reference_id=f"bulk:{sender_label}" if sender_label else "bulk",
+                            error_message=err_msg,
+                        )
+                        results.append({"to": f"+{to_digits}", "from": sender_label, "status": "failed", "message_id": rec["id"], "error": err_msg})
+                self._send_json(
+                    200 if sent_cnt > 0 or fail_cnt == 0 else 503,
+                    {
+                        "ok": sent_cnt > 0,
+                        "total": len(results),
+                        "sent": sent_cnt,
+                        "failed": fail_cnt,
+                        "results": results,
+                        "message": f"Bulk completed: {sent_cnt} sent, {fail_cnt} failed.",
+                    },
+                )
+                return
+
+            # Business Profiles / Industry Formats (Hospital, School, Shop, Custom)
+            if path == "/api/admin/profiles" and method == "GET":
+                self._send_json(200, {"ok": True, "profiles": ctx.db.list_business_profiles()})
+                return
+
+            if path == "/api/admin/profiles" and method == "POST":
+                data, err = self._read_json()
+                if err or data is None:
+                    self._send_json(400, {"ok": False, "error": "invalid_json", "message": err})
+                    return
+                if not str(data.get("business_name", "")).strip():
+                    self._send_json(400, {"ok": False, "error": "missing_name", "message": "Business / Hospital / School name is required."})
+                    return
+                prof = ctx.db.create_business_profile(data)
+                self._send_json(201, {"ok": True, "profile": prof})
+                return
+
+            m_prof = re.match(r"^/api/admin/profiles/([^/]+)$", path)
+            if m_prof:
+                pid = m_prof.group(1)
+                if method == "PUT":
+                    data, err = self._read_json()
+                    if err or data is None:
+                        self._send_json(400, {"ok": False, "error": "invalid_json", "message": err})
+                        return
+                    updated = ctx.db.update_business_profile(pid, data)
+                    if not updated:
+                        self._send_json(404, {"ok": False, "error": "not_found", "message": "Profile not found."})
+                        return
+                    self._send_json(200, {"ok": True, "profile": updated})
+                    return
+                if method == "DELETE":
+                    ok = ctx.db.delete_business_profile(pid)
+                    self._send_json(200 if ok else 404, {"ok": ok})
+                    return
+
+            # Direct File / PDF Attachment Send from Admin Console
+            if path == "/api/admin/documents/send" and method == "POST":
+                data, err = self._read_json()
+                if err or data is None:
+                    self._send_json(400, {"ok": False, "error": "invalid_json", "message": err})
+                    return
+                to_digits, phone_err = normalize_phone(str(data.get("to", "")))
+                if phone_err or not to_digits:
+                    self._send_json(400, {"ok": False, "error": "invalid_phone", "message": phone_err})
+                    return
+                caption = str(data.get("caption") or data.get("message") or "").strip()
+                filename = str(data.get("filename", "attachment.pdf")).strip() or "attachment.pdf"
+                b64_raw = str(data.get("file_base64", "")).split(",")[-1]
+                if not b64_raw:
+                    self._send_json(400, {"ok": False, "error": "missing_file", "message": "Select a file to attach."})
+                    return
+                try:
+                    file_bytes = base64.b64decode(b64_raw)
+                except Exception:
+                    self._send_json(400, {"ok": False, "error": "invalid_base64", "message": "Invalid file payload."})
+                    return
+                safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", filename)
+                if not safe_name.lower().endswith((".pdf", ".png", ".jpg", ".jpeg", ".xlsx", ".csv", ".txt", ".docx")):
+                    safe_name += ".pdf"
+                app_id = str(data.get("app_id", "")).strip() or None
+                tmp_dir, tmp_path = _stage_clean_temp_file(safe_name, file_bytes)
+                try:
+                    send_res = ctx.wa.send_document(to_digits, tmp_path, caption=caption, filename=safe_name)
+                finally:
+                    _cleanup_temp_dir_later(tmp_dir, delay_seconds=15.0 if ("send_res" in locals() and send_res.get("ok")) else 3.0)
+                if send_res.get("ok"):
+                    rec = ctx.db.record_message(
+                        recipient=f"+{to_digits}",
+                        body=f"[Attachment: {safe_name}] {caption}".strip(),
+                        status="sent",
+                        kind="document",
+                        app_id=app_id,
+                        reference_id=safe_name,
+                        sent_at=send_res.get("sent_at"),
+                    )
+                    self._send_json(200, {"ok": True, "filename": safe_name, "message": rec})
+                else:
+                    err_code = send_res.get("error_code", "document_send_failed")
+                    err_msg = send_res.get("error", "Attachment delivery failed.")
+                    rec = ctx.db.record_message(
+                        recipient=f"+{to_digits}",
+                        body=f"[Attachment: {safe_name}] {caption}".strip(),
+                        status="failed",
+                        kind="document",
+                        app_id=app_id,
+                        reference_id=safe_name,
+                        error_message=err_msg,
+                    )
+                    http_status = 503 if err_code in ("whatsapp_not_connected", "browser_closed") else 502
+                    self._send_json(http_status, {"ok": False, "error": err_code, "message": err_msg, "record": rec})
+                return
+
+            # Invoice / Receipt PDF Preview & Send
+            if path == "/api/admin/invoices/pdf" and method == "POST":
+                data, err = self._read_json()
+                if err or data is None:
+                    self._send_json(400, {"ok": False, "error": "invalid_json", "message": err})
+                    return
+                pid = str(data.get("profile_id", "")).strip()
+                profile = ctx.db.get_business_profile(pid) if pid else {}
+                pdf_bytes, filename = generate_invoice_pdf(profile or {}, data.get("invoice") or data)
+                self._send_bytes(200, pdf_bytes, "application/pdf", filename=filename, is_api=True)
+                return
+
+            if path == "/api/admin/invoices/send" and method == "POST":
+                data, err = self._read_json()
+                if err or data is None:
+                    self._send_json(400, {"ok": False, "error": "invalid_json", "message": err})
+                    return
+                to_digits, phone_err = normalize_phone(str(data.get("to", "")))
+                if phone_err or not to_digits:
+                    self._send_json(400, {"ok": False, "error": "invalid_phone", "message": phone_err})
+                    return
+                pid = str(data.get("profile_id", "")).strip()
+                app_id = str(data.get("app_id", "")).strip() or None
+                profile = ctx.db.get_business_profile(pid) if pid else {}
+                inv = data.get("invoice") or data
+                pdf_bytes, filename = generate_invoice_pdf(profile or {}, inv)
+                ty_note = str(inv.get("thank_you_message") or (profile or {}).get("thank_you_note") or "").strip()
+                default_cap = f"Invoice {filename} from {(profile or {}).get('business_name') or inv.get('business_name') or BRAND_NAME}" + (f" - {ty_note}" if ty_note else "")
+                caption = str(data.get("caption") or data.get("message") or default_cap).strip()
+                tmp_dir, tmp_path = _stage_clean_temp_file(filename, pdf_bytes)
+                try:
+                    send_res = ctx.wa.send_document(to_digits, tmp_path, caption=caption, filename=filename)
+                finally:
+                    _cleanup_temp_dir_later(tmp_dir, delay_seconds=15.0 if ("send_res" in locals() and send_res.get("ok")) else 3.0)
+                if send_res.get("ok"):
+                    rec = ctx.db.record_message(
+                        recipient=f"+{to_digits}",
+                        body=f"[Invoice PDF: {filename}] {caption}",
+                        status="sent",
+                        kind="document",
+                        app_id=app_id,
+                        reference_id=filename,
+                        sent_at=send_res.get("sent_at"),
+                    )
+                    self._send_json(200, {"ok": True, "filename": filename, "message": rec})
+                else:
+                    err_code = send_res.get("error_code", "document_send_failed")
+                    err_msg = send_res.get("error", "PDF delivery failed.")
+                    rec = ctx.db.record_message(
+                        recipient=f"+{to_digits}",
+                        body=f"[Invoice PDF: {filename}] {caption}",
+                        status="failed",
+                        kind="document",
+                        app_id=app_id,
+                        reference_id=filename,
+                        error_message=err_msg,
+                    )
+                    http_status = 503 if err_code in ("whatsapp_not_connected", "browser_closed") else 502
+                    self._send_json(http_status, {"ok": False, "error": err_code, "message": err_msg, "record": rec})
+                return
+
+            # Messages
+            if path == "/api/admin/messages" and method == "GET":
+                search = (query.get("search") or [""])[0].strip()
+                status = (query.get("status") or [""])[0].strip()
+                kind = (query.get("kind") or [""])[0].strip()
+                app_id = (query.get("app_id") or [""])[0].strip()
+                limit = int((query.get("limit") or ["100"])[0])
+                offset = int((query.get("offset") or ["0"])[0])
+                rows, total = ctx.db.list_messages(search=search, status=status, kind=kind, app_id=app_id, limit=limit, offset=offset)
+                self._send_json(200, {"ok": True, "messages": rows, "total": total})
+                return
+
+            if path == "/api/admin/messages/export" and method == "GET":
+                rows, _ = ctx.db.list_messages(limit=500)
+                buf = io.StringIO()
+                writer = csv.writer(buf)
+                writer.writerow(["ID", "Application", "Recipient", "Kind", "Status", "Provider", "Reference ID", "Error", "Created At", "Sent At", "Body"])
+                for r in rows:
+                    writer.writerow([
+                        r.get("id", ""),
+                        r.get("app_name") or "Admin Console",
+                        r.get("recipient", ""),
+                        r.get("kind", ""),
+                        r.get("status", ""),
+                        r.get("provider", ""),
+                        r.get("reference_id") or "",
+                        r.get("error_message") or "",
+                        r.get("created_at", ""),
+                        r.get("sent_at") or "",
+                        r.get("body", ""),
+                    ])
+                self._send_bytes(200, buf.getvalue().encode("utf-8-sig"), "text/csv; charset=utf-8", filename="nd_whatsapp_messages.csv", is_api=True)
+                return
+
+            if path == "/api/admin/messages/send" and method == "POST":
+                data, err = self._read_json()
+                if err or data is None:
+                    self._send_json(400, {"ok": False, "error": "invalid_json", "message": err})
+                    return
+                to_digits, phone_err = normalize_phone(str(data.get("to", "")))
+                if phone_err or not to_digits:
+                    self._send_json(400, {"ok": False, "error": "invalid_phone", "message": phone_err})
+                    return
+                message = str(data.get("message", "")).strip()
+                if not message:
+                    self._send_json(400, {"ok": False, "error": "empty_message", "message": "Message text is required."})
+                    return
+                app_id = str(data.get("app_id", "")).strip() or None
+                ref_id = str(data.get("reference_id", "")).strip() or "admin_console"
+                send_res = ctx.wa.send_message(to_digits, message)
+                if send_res.get("ok"):
+                    rec = ctx.db.record_message(
+                        recipient=f"+{to_digits}",
+                        body=message,
+                        status="sent",
+                        kind="text",
+                        app_id=app_id,
+                        reference_id=ref_id,
+                        sent_at=send_res.get("sent_at"),
+                    )
+                    self._send_json(200, {"ok": True, "message": rec})
+                else:
+                    err_code = send_res.get("error_code", "send_failed")
+                    err_msg = send_res.get("error", "Message delivery failed.")
+                    rec = ctx.db.record_message(
+                        recipient=f"+{to_digits}",
+                        body=message,
+                        status="failed",
+                        kind="text",
+                        app_id=app_id,
+                        reference_id=ref_id,
+                        error_message=err_msg,
+                    )
+                    http_status = 503 if err_code in ("whatsapp_not_connected", "browser_closed") else 502
+                    self._send_json(http_status, {"ok": False, "error": err_code, "message": err_msg, "record": rec})
+                return
+
+            # OTP Admin Tools
+            if path == "/api/admin/otps" and method == "GET":
+                self._send_json(200, {"ok": True, "otps": ctx.db.list_otps(limit=100)})
+                return
+
+            if path == "/api/admin/otp/send" and method == "POST":
+                data, err = self._read_json()
+                if err or data is None:
+                    self._send_json(400, {"ok": False, "error": "invalid_json", "message": err})
+                    return
+                app_id = str(data.get("app_id", "")).strip() or None
+                status_code, payload, _ = self._process_otp_send(data=data, app_id=app_id, api_key_id=None)
+                self._send_json(status_code, payload)
+                return
+
+            if path == "/api/admin/otp/verify" and method == "POST":
+                data, err = self._read_json()
+                if err or data is None:
+                    self._send_json(400, {"ok": False, "error": "invalid_json", "message": err})
+                    return
+                status_code, payload, _ = self._process_otp_verify(data=data)
+                self._send_json(status_code, payload)
+                return
+
+            # Logs
+            if path == "/api/admin/logs" and method == "GET":
+                limit = int((query.get("limit") or ["100"])[0])
+                app_id = (query.get("app_id") or [""])[0].strip()
+                self._send_json(200, {"ok": True, "logs": ctx.db.list_logs(limit=limit, app_id=app_id)})
+                return
+
+            # Settings
+            if path == "/api/admin/settings" and method == "GET":
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "settings": ctx.db.get_settings(),
+                        "effective_base_url": ctx.effective_base_url(self.headers),
+                    },
+                )
+                return
+
+            if path == "/api/admin/settings" and method == "PUT":
+                data, err = self._read_json()
+                if err or data is None:
+                    self._send_json(400, {"ok": False, "error": "invalid_json", "message": err})
+                    return
+                allowed_keys = {
+                    "gateway_base_url",
+                    "otp_default_length",
+                    "otp_default_ttl_seconds",
+                    "otp_max_attempts",
+                    "otp_default_template",
+                    "default_rate_limit_per_min",
+                    "default_daily_limit",
+                    "wa_browser_channel",
+                    "wa_headless",
+                    "wa_send_timeout_seconds",
+                }
+                clean = {k: str(v).strip() for k, v in data.items() if k in allowed_keys}
+                updated = ctx.db.set_settings(clean)
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "settings": updated,
+                        "effective_base_url": ctx.effective_base_url(self.headers),
+                    },
+                )
+                return
+
+            if path == "/api/admin/backup" and method == "GET":
+                data = ctx.db.export_backup_bytes()
+                self._send_bytes(200, data, "application/octet-stream", filename="nd_gateway_backup.db", is_api=True)
+                return
+
+            self._send_json(404, {"ok": False, "error": "not_found", "message": "Admin endpoint not found."})
+
+        # ---------- Static SPA Serving ----------
+
+        def _serve_static(self, req_path: str) -> None:
+            rel = req_path.lstrip("/")
+            if not rel:
+                rel = "index.html"
+            target = (STATIC_DIR / rel).resolve()
+            static_root = STATIC_DIR.resolve()
+            if not str(target).startswith(str(static_root)) or not target.is_file():
+                # SPA fallback for client routes
+                target = static_root / "index.html"
+            if not target.is_file():
+                self._send_bytes(404, b"Static frontend missing.", "text/plain; charset=utf-8")
+                return
+            mime, _ = mimetypes.guess_type(str(target))
+            data = target.read_bytes()
+            self._send_bytes(200, data, mime or "application/octet-stream", is_api=False)
+
+    return GatewayHandler
+
+
+def create_server(host: str, port: int, ctx: GatewayContext) -> ThreadingHTTPServer:
+    handler = make_handler(ctx)
+    return ThreadingHTTPServer((host, port), handler)

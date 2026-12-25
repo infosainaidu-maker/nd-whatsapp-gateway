@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+*.spec
+_pyinstaller_*/
+data/
+nd_gateway_data/
+.env
+*.db
+*.db-wal
+*.db-shm
+last_doc_error.png
+*.log
