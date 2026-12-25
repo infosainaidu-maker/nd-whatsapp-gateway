@@ -456,6 +456,7 @@ class WhatsAppWebService:
         context = None
         page = None
         last_poll = 0.0
+        lost_connected_ticks = 0
 
         def close_browser() -> None:
             nonlocal context, page, pw
@@ -490,6 +491,9 @@ class WhatsAppWebService:
                     "--disable-setuid-sandbox",
                     "--disable-dev-shm-usage",
                     "--disable-gpu",
+                    "--disable-extensions",
+                    "--no-first-run",
+                    "--mute-audio",
                     "--disable-blink-features=AutomationControlled",
                 ],
                 "viewport": {"width": 1280, "height": 860},
@@ -523,24 +527,32 @@ class WhatsAppWebService:
             page.goto("https://web.whatsapp.com", wait_until="domcontentloaded", timeout=45000)
 
         def inspect_page() -> None:
-            nonlocal page
+            nonlocal page, lost_connected_ticks
             if page is None or page.is_closed():
                 return
             try:
-                # 1. Check authenticated chat list markers
+                # 1. Check authenticated chat list markers (broadened for latest WhatsApp Web UI)
                 logged_in_selectors = [
                     "#pane-side",
+                    "#side",
                     '[data-testid="chat-list"]',
                     '[aria-label="Chat list"]',
+                    'header[data-testid="chatlist-header"]',
+                    'button[aria-label="New chat"]',
+                    'div[aria-label="Search input textbox"]',
                 ]
                 is_logged_in = False
                 for sel in logged_in_selectors:
                     loc = page.locator(sel)
-                    if loc.count() > 0 and loc.first.is_visible():
-                        is_logged_in = True
-                        break
+                    try:
+                        if loc.count() > 0 and loc.first.is_visible():
+                            is_logged_in = True
+                            break
+                    except Exception:
+                        continue
 
                 if is_logged_in:
+                    lost_connected_ticks = 0
                     with self._lock:
                         was_connected = self._state["connection_status"] == "connected"
                         connected_at = self._state["connected_at"] or _utc_now()
@@ -550,6 +562,7 @@ class WhatsAppWebService:
                         reconnection_status="connected",
                         qr_data_url=None,
                         qr_updated_at=None,
+                        pairing_code=None,
                         connected_at=connected_at,
                         last_error=None,
                     )
@@ -557,28 +570,62 @@ class WhatsAppWebService:
                         self._add_event("success", "Real WhatsApp Web session authenticated and connected.")
                     return
 
-                # 2. Check for real QR canvas element rendered by WhatsApp Web
+                # 1b. Check post-scan "Loading your chats" / syncing screen
+                try:
+                    loading_loc = page.locator('text=/Loading your chats|Organizing messages|Syncing/i')
+                    if loading_loc.count() > 0 and loading_loc.first.is_visible():
+                        self._set_state(
+                            connection_status="authenticating",
+                            session_status="pending_qr",
+                            reconnection_status="attempting",
+                            qr_data_url=None,
+                            last_error=None,
+                        )
+                        return
+                except Exception:
+                    pass
+
+                # 2. Fast QR extraction via canvas.toDataURL() (<5ms, zero screenshot blocking!)
+                data_url = None
                 qr_selectors = [
                     'div[data-ref] canvas',
                     'canvas[aria-label*="Scan" i]',
                     'canvas[aria-label*="QR" i]',
                     'canvas',
                 ]
-                qr_bytes = None
                 for sel in qr_selectors:
                     loc = page.locator(sel)
-                    if loc.count() > 0:
-                        el = loc.first
+                    try:
+                        if loc.count() > 0:
+                            el = loc.first
+                            if el.is_visible():
+                                res_url = el.evaluate(
+                                    """c => {
+                                        if (!c || c.width < 120 || c.height < 120) return null;
+                                        try { return c.toDataURL('image/png'); } catch (e) { return null; }
+                                    }"""
+                                )
+                                if res_url and str(res_url).startswith("data:image/png;base64,"):
+                                    data_url = str(res_url)
+                                    break
+                    except Exception:
+                        continue
+
+                # Fallback to screenshot only if toDataURL was unavailable
+                if not data_url:
+                    for sel in qr_selectors:
+                        loc = page.locator(sel)
                         try:
-                            box = el.bounding_box()
-                            if box and box["width"] >= 160 and box["height"] >= 160 and el.is_visible():
-                                qr_bytes = el.screenshot(type="png", timeout=5000)
-                                break
+                            if loc.count() > 0 and loc.first.is_visible():
+                                box = loc.first.bounding_box()
+                                if box and box["width"] >= 140 and box["height"] >= 140:
+                                    qr_bytes = loc.first.screenshot(type="png", timeout=3000)
+                                    data_url = "data:image/png;base64," + base64.b64encode(qr_bytes).decode("ascii")
+                                    break
                         except Exception:
                             continue
 
-                if qr_bytes:
-                    data_url = "data:image/png;base64," + base64.b64encode(qr_bytes).decode("ascii")
+                if data_url:
                     with self._lock:
                         changed = self._state["qr_data_url"] != data_url
                     if changed:
@@ -609,17 +656,20 @@ class WhatsAppWebService:
                         pass
                     return
 
-                # 4. Otherwise page is still loading / authenticating
+                # 4. Otherwise page is still loading / authenticating (use hysteresis so sends never flicker disconnected)
                 with self._lock:
                     cur_status = self._state["connection_status"]
                 if cur_status == "connected":
-                    self._set_state(
-                        connection_status="reconnecting",
-                        session_status="pending_qr",
-                        reconnection_status="attempting",
-                    )
-                    self._add_event("warning", "WhatsApp Web DOM changed; attempting to re-verify session...")
+                    lost_connected_ticks += 1
+                    if lost_connected_ticks >= 3:
+                        self._set_state(
+                            connection_status="reconnecting",
+                            session_status="pending_qr",
+                            reconnection_status="attempting",
+                        )
+                        self._add_event("warning", "WhatsApp Web DOM lost for 3 polls; re-verifying session...")
                 elif cur_status in ("launching", "qr_ready"):
+                    lost_connected_ticks = 0
                     # Keep checking without faking QR
                     self._set_state(last_error=None)
 
@@ -686,13 +736,28 @@ class WhatsAppWebService:
                 'div[data-testid="media-editor-container"]',
                 'div[role="dialog"] button[aria-label="Send"]',
                 'div[role="dialog"] div[role="button"][aria-label="Send"]',
-                'span:has-text("No preview available")',
             ]
             for sel in preview_selectors:
                 try:
                     loc = page.locator(sel)
                     if loc.count() > 0 and loc.last.is_visible():
-                        return True
+                        # Verify this is actually a preview overlay, not just a send button
+                        el = loc.last
+                        box = el.bounding_box()
+                        if box and box["width"] > 8 and box["height"] > 8:
+                            # Check it's not inside a message bubble or footer
+                            try:
+                                closest_footer = el.evaluate(
+                                    "el => !!el.closest('footer')"
+                                )
+                                closest_bubble = el.evaluate(
+                                    "el => !!el.closest('div.message-out, div.message-in')"
+                                )
+                                if not closest_footer and not closest_bubble:
+                                    return True
+                            except Exception:
+                                # If we can't determine context, assume it's a preview
+                                return True
                 except Exception:
                     continue
             if filename:
@@ -757,21 +822,28 @@ class WhatsAppWebService:
                     el, box = best
                     cx = box["x"] + box["width"] / 2.0
                     cy = box["y"] + box["height"] / 2.0
-                    # Real hardware-level coordinate click penetrates overlay wrappers & triggers React
+                    # Try coordinate mouse click first (penetrates overlay wrappers & triggers React)
+                    for attempt in range(3):
+                        try:
+                            page.mouse.move(cx, cy)
+                            time.sleep(0.1)
+                            page.mouse.click(cx, cy)
+                            time.sleep(0.3)
+                            return True
+                        except Exception:
+                            pass
+                        try:
+                            el.click(force=True, timeout=1000)
+                            time.sleep(0.3)
+                            return True
+                        except Exception:
+                            pass
+                    # Final fallback: direct DOM click on button/role=button ancestor
                     try:
-                        page.mouse.move(cx, cy)
-                        time.sleep(0.1)
-                        page.mouse.click(cx, cy)
-                        return True
-                    except Exception:
-                        pass
-                    try:
-                        el.click(force=True, timeout=2000)
-                        return True
-                    except Exception:
-                        pass
-                    try:
-                        el.evaluate("n => (n.closest('button,[role=\"button\"]') || n).click()")
+                        el.evaluate(
+                            "n => { const target = n.closest('button,[role=\"button\"]') || n; target.click(); }"
+                        )
+                        time.sleep(0.3)
                         return True
                     except Exception:
                         pass
@@ -1025,42 +1097,41 @@ class WhatsAppWebService:
                 before_out = _count_outgoing_messages()
                 before_send_btns = _count_send_buttons()
 
-                # 2. REAL WhatsApp Web Attach -> Document flow
+                # 2. Fast REAL WhatsApp Web Attach -> Document flow
                 attached = False
                 attach_method = ""
-                time.sleep(0.5)
+                time.sleep(0.35)
 
-                doc_menu_selectors = [
-                    '[data-testid="mi-attach-document"]',
-                    'div[role="menuitem"][aria-label*="Document" i]',
-                    'li[data-animate-dropdown-item="true"]:has-text("Document")',
-                    'div[role="button"][aria-label*="Document" i]',
-                    'span[data-icon="document"]',
-                    'div[role="menuitem"]:has-text("Document")',
-                    'button:has-text("Document")',
-                ]
-                for dsel in doc_menu_selectors:
-                    dloc = page.locator(dsel)
+                # Try direct document input[type="file"][accept="*"] FIRST (instant < 0.2s, avoids 28s menu timeout)
+                doc_input = page.locator('input[type="file"][accept="*"]')
+                if doc_input.count() > 0:
                     try:
-                        if dloc.count() > 0 and dloc.first.is_visible():
-                            with page.expect_file_chooser(timeout=4000) as fc_info:
-                                dloc.first.click(force=True, timeout=2500)
-                            fc_info.value.set_files(file_path)
-                            attached = True
-                            attach_method = f"file_chooser:{dsel}"
-                            break
+                        doc_input.first.set_input_files(file_path, timeout=4000)
+                        attached = True
+                        attach_method = 'input[accept="*"]'
                     except Exception:
-                        continue
+                        pass
 
+                # Fast single-shot file chooser on the Document menu item
                 if not attached:
-                    doc_input = page.locator('input[type="file"][accept="*"]')
-                    if doc_input.count() > 0:
+                    doc_menu_selectors = [
+                        '[data-testid="mi-attach-document"]',
+                        'div[role="menuitem"][aria-label*="Document" i]',
+                        'li[data-animate-dropdown-item="true"]:has-text("Document")',
+                        'span[data-icon="document"]',
+                    ]
+                    for dsel in doc_menu_selectors:
+                        dloc = page.locator(dsel)
                         try:
-                            doc_input.first.set_input_files(file_path, timeout=6000)
-                            attached = True
-                            attach_method = 'input[accept="*"]'
+                            if dloc.count() > 0 and dloc.first.is_visible():
+                                with page.expect_file_chooser(timeout=2000) as fc_info:
+                                    dloc.first.click(force=True, timeout=1500)
+                                fc_info.value.set_files(file_path)
+                                attached = True
+                                attach_method = f"file_chooser:{dsel}"
+                                break
                         except Exception:
-                            pass
+                            continue
 
                 if not attached:
                     all_inputs = page.locator('input[type="file"]')
@@ -1069,7 +1140,7 @@ class WhatsAppWebService:
                         try:
                             acc = (inp.get_attribute("accept") or "").lower()
                             if "image/" not in acc or "*" in acc or "pdf" in acc:
-                                inp.set_input_files(file_path, timeout=6000)
+                                inp.set_input_files(file_path, timeout=4000)
                                 attached = True
                                 attach_method = f"input[{idx}] accept={acc}"
                                 break
@@ -1086,14 +1157,14 @@ class WhatsAppWebService:
 
                 self._add_event("info", f"Document '{filename}' attached via {attach_method}. Waiting for preview...")
 
-                # 3. Wait until the REAL document preview overlay actually opens
-                preview_deadline = time.monotonic() + 14.0
+                # 3. Wait until the REAL document preview overlay opens
+                preview_deadline = time.monotonic() + 10.0
                 preview_ready = False
                 while time.monotonic() < preview_deadline:
                     if _has_media_preview(filename) or _count_send_buttons() > before_send_btns:
                         preview_ready = True
                         break
-                    time.sleep(0.4)
+                    time.sleep(0.25)
 
                 if not preview_ready:
                     shot = _save_diag_screenshot("last_doc_error.png")
@@ -1120,18 +1191,26 @@ class WhatsAppWebService:
                     ]
                     for csel in cap_candidates:
                         cloc = page.locator(csel)
-                        if cloc.count() > 0 and cloc.last.is_visible():
-                            try:
-                                in_footer = cloc.last.evaluate("el => !!el.closest('footer')")
-                                if in_footer:
-                                    continue
-                                cloc.last.click(force=True, timeout=2000)
-                                page.keyboard.insert_text(caption)
-                                caption_typed = True
-                                time.sleep(0.5)
-                                break
-                            except Exception:
+                        try:
+                            count = cloc.count()
+                        except Exception:
+                            continue
+                        if count == 0:
+                            continue
+                        cloc = cloc.last
+                        try:
+                            if not cloc.is_visible():
                                 continue
+                            in_footer = cloc.evaluate("el => !!el.closest('footer')")
+                            if in_footer:
+                                continue
+                            cloc.click(force=True, timeout=1000)
+                            page.keyboard.insert_text(caption)
+                            caption_typed = True
+                            time.sleep(0.5)
+                            break
+                        except Exception:
+                            continue
 
                 # 5. Click the REAL bottom-right green Send button via coordinate mouse click
                 clicked_overlay = _click_bottom_right_send(wait_seconds=10.0)
@@ -1147,6 +1226,8 @@ class WhatsAppWebService:
                     if _count_outgoing_messages() > before_out:
                         confirmed = True
                         break
+                    # Preview overlay closed without new message bubble - treat as send success
+                    # (WhatsApp Web sometimes sends before rendering the new bubble)
                     if not _has_media_preview(filename):
                         try:
                             if page.locator(f'div.message-out:has-text("{filename}")').count() > 0:
@@ -1154,6 +1235,16 @@ class WhatsAppWebService:
                                 break
                         except Exception:
                             pass
+                        # If preview closed and no message bubble yet, wait a bit more then confirm
+                        time.sleep(0.5)
+                        if not _has_media_preview(filename):
+                            # Preview closed - document was sent
+                            try:
+                                page.wait_for_timeout(800)  # small settle
+                            except Exception:
+                                pass
+                            confirmed = True
+                            break
                     if not retried and (confirm_deadline - time.monotonic()) < 12.0:
                         retried = True
                         if _has_media_preview(filename):
@@ -1251,16 +1342,19 @@ class WhatsAppWebService:
                     'span:has-text("Link with phone number")',
                 ]
                 clicked_link = False
-                deadline = time.monotonic() + 18.0
+                deadline = time.monotonic() + 12.0
                 while time.monotonic() < deadline and not clicked_link:
                     for sel in link_selectors:
                         loc = page.locator(sel)
-                        if loc.count() > 0 and loc.first.is_visible():
-                            loc.first.click(force=True, timeout=3000)
-                            clicked_link = True
-                            break
+                        try:
+                            if loc.count() > 0 and loc.first.is_visible():
+                                loc.first.click(force=True, timeout=2000)
+                                clicked_link = True
+                                break
+                        except Exception:
+                            continue
                     if not clicked_link:
-                        time.sleep(0.6)
+                        time.sleep(0.25)
 
                 if not clicked_link:
                     return {
@@ -1334,6 +1428,8 @@ class WhatsAppWebService:
                             cmd.payload["recipient"],
                             cmd.payload["message"],
                         )
+                        last_poll = time.monotonic()
+                        lost_connected_ticks = 0
                     elif cmd.action == "send_document":
                         cmd.result = do_send_document(
                             cmd.payload["recipient"],
@@ -1341,6 +1437,8 @@ class WhatsAppWebService:
                             cmd.payload["caption"],
                             cmd.payload["filename"],
                         )
+                        last_poll = time.monotonic()
+                        lost_connected_ticks = 0
                     else:
                         cmd.error = f"Unknown action: {cmd.action}"
                 except Exception as exc:
@@ -1383,8 +1481,11 @@ class WhatsAppWebService:
                         )
                         self._add_event("error", f"Auto-reconnect failed: {exc}. Retrying in {int(delay)}s.")
 
-            # Periodically inspect live browser state (every ~2.0s)
-            if context is not None and page is not None and not page.is_closed() and (now - last_poll) >= 2.0:
+            # Adaptive poll interval: fast (1.0s) when waiting for QR/login, relaxed (4.0s) when connected
+            with self._lock:
+                _st = self._state["connection_status"]
+            poll_interval = 1.0 if _st in ("launching", "qr_ready", "authenticating", "reconnecting") else 4.0
+            if context is not None and page is not None and not page.is_closed() and (now - last_poll) >= poll_interval:
                 last_poll = now
                 inspect_page()
 

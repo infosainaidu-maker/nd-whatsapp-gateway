@@ -158,26 +158,95 @@
   $("#modal-backdrop").addEventListener("click", closeModal);
 
   // ---- Auth Flow ----
-  function showAuth(needsSetup) {
+  function showAuth(needsSetup, opts = {}) {
     state.needsSetup = needsSetup;
     stopWaPoll();
     $("#app-shell").classList.add("hidden");
     $("#auth-screen").classList.remove("hidden");
     $("#auth-error").classList.add("hidden");
-    if (needsSetup) {
-      $("#auth-subtitle").textContent = "First-time setup: create your secure administrator account. No default password is hardcoded.";
-      $("#auth-fullname-wrap").classList.remove("hidden");
-      $("#auth-submit").textContent = "Create Admin Account & Launch";
-      $("#auth-password").setAttribute("autocomplete", "new-password");
-    } else {
-      $("#auth-subtitle").textContent = "Sign in to manage your WhatsApp Web QR connection, external applications, and API keys.";
-      $("#auth-fullname-wrap").classList.add("hidden");
-      $("#auth-submit").textContent = "Sign In to Gateway";
-      $("#auth-password").setAttribute("autocomplete", "current-password");
+    const uErr = $("#unlock-error");
+    const ghErr = $("#github-auth-error");
+    if (uErr) uErr.classList.add("hidden");
+    if (ghErr) ghErr.classList.add("hidden");
+
+    const params = new URLSearchParams(window.location.search);
+    const authError = params.get("auth_error");
+    if (authError) {
+      const msgMap = {
+        unauthorized_github_account: "Access denied. Only the authorized owner GitHub account can sign in.",
+        device_locked: "Device is locked. Enter the access code first.",
+        invalid_oauth_state: "Security verification failed. Please try again.",
+        github_not_configured: "GitHub Sign-In is not configured on this server yet.",
+        github_auth_failed: "GitHub Sign-In failed. Please try again.",
+        token_exchange_failed: "Could not complete GitHub token exchange.",
+      };
+      const friendly = msgMap[authError] || `Authentication error: ${authError}`;
+      if (opts.githubOnly && ghErr) {
+        ghErr.textContent = friendly;
+        ghErr.classList.remove("hidden");
+      } else {
+        $("#auth-error").textContent = friendly;
+        $("#auth-error").classList.remove("hidden");
+      }
+      window.history.replaceState({}, document.title, window.location.pathname);
     }
+
+    const uForm = $("#unlock-form");
+    const ghWrap = $("#github-auth-wrap");
+    const brandBlock = $("#auth-brand-block");
+
+    if (opts.needsDeviceUnlock) {
+      document.title = "Access";
+      if (brandBlock) brandBlock.classList.add("hidden");
+      uForm.classList.remove("hidden");
+      ghWrap.classList.add("hidden");
+      $("#auth-subtitle").textContent = "";
+      return;
+    }
+
+    document.title = "ND WhatsApp Gateway | Naidu Digital";
+    if (brandBlock) brandBlock.classList.remove("hidden");
+    uForm.classList.add("hidden");
+    ghWrap.classList.remove("hidden");
+    $("#auth-subtitle").textContent = "Sign in with your authorized GitHub account to continue.";
   }
 
+  // Disable right-click and common view-source/inspect shortcuts
+  document.addEventListener("contextmenu", (e) => e.preventDefault());
+  document.addEventListener("keydown", (e) => {
+    const k = (e.key || "").toLowerCase();
+    if (
+      e.key === "F12" ||
+      (e.ctrlKey && e.shiftKey && (k === "i" || k === "j" || k === "c")) ||
+      (e.ctrlKey && (k === "u" || k === "s"))
+    ) {
+      e.preventDefault();
+    }
+  });
+
+  $("#unlock-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const errEl = $("#unlock-error");
+    errEl.classList.add("hidden");
+    const code = $("#unlock-code").value;
+    const btn = $("#unlock-submit");
+    btn.disabled = true;
+    try {
+      const r = await api("/api/admin/auth/unlock", { method: "POST", body: { code } });
+      if (!r.ok) {
+        errEl.textContent = r.data.message || "Access denied.";
+        errEl.classList.remove("hidden");
+        return;
+      }
+      $("#unlock-code").value = "";
+      boot();
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
   function showApp() {
+    document.title = "ND WhatsApp Gateway | Naidu Digital";
     $("#auth-screen").classList.add("hidden");
     $("#app-shell").classList.remove("hidden");
     const name = state.admin?.full_name || state.admin?.username || "Administrator";
@@ -185,33 +254,6 @@
     $("#user-avatar").textContent = name.charAt(0).toUpperCase();
     navigate(state.view || "dashboard");
   }
-
-  $("#auth-form").addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const errEl = $("#auth-error");
-    errEl.classList.add("hidden");
-    const username = $("#auth-username").value.trim();
-    const password = $("#auth-password").value;
-    const full_name = $("#auth-fullname").value.trim();
-    const btn = $("#auth-submit");
-    btn.disabled = true;
-    try {
-      const endpoint = state.needsSetup ? "/api/admin/auth/setup" : "/api/admin/auth/login";
-      const payload = state.needsSetup ? { username, password, full_name } : { username, password };
-      const r = await api(endpoint, { method: "POST", body: payload });
-      if (!r.ok) {
-        errEl.textContent = r.data.message || "Authentication failed.";
-        errEl.classList.remove("hidden");
-        return;
-      }
-      state.admin = r.data.admin;
-      $("#auth-password").value = "";
-      toast(state.needsSetup ? "Administrator account created." : "Welcome back.", "ok");
-      showApp();
-    } finally {
-      btn.disabled = false;
-    }
-  });
 
   $("#logout-btn").addEventListener("click", async () => {
     await api("/api/admin/auth/logout", { method: "POST" });
@@ -2038,9 +2080,25 @@ Create a clean, reusable backend service module (sendMessage, sendPdf, sendInvoi
       state.admin = r.data.admin;
       showApp();
     } else {
-      showAuth(Boolean(r.data.needs_setup));
+      showAuth(Boolean(r.data.needs_setup), {
+        needsDeviceUnlock: Boolean(r.data.needs_device_unlock),
+        githubOnly: Boolean(r.data.github_only),
+      });
     }
   }
+
+  // Disable right-click and common view-source/inspect shortcuts
+  document.addEventListener("contextmenu", (e) => e.preventDefault());
+  document.addEventListener("keydown", (e) => {
+    const k = (e.key || "").toLowerCase();
+    if (
+      e.key === "F12" ||
+      (e.ctrlKey && e.shiftKey && (k === "i" || k === "j" || k === "c")) ||
+      (e.ctrlKey && (k === "u" || k === "s"))
+    ) {
+      e.preventDefault();
+    }
+  });
 
   boot();
 })();

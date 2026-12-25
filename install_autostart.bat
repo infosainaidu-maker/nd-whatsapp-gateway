@@ -4,7 +4,11 @@ echo ================================================================
 echo  Installing ND WhatsApp Gateway Windows Background Auto-Start
 echo ================================================================
 set "SCRIPT_DIR=%~dp0"
-set "EXE_PATH=%SCRIPT_DIR%..\exe\NDWhatsAppGateway_v14.exe"
+set "EXE_PATH=%SCRIPT_DIR%..\exe\NDWhatsAppGateway_v19.exe"
+if not exist "%EXE_PATH%" set "EXE_PATH=%SCRIPT_DIR%..\exe\NDWhatsAppGateway_v18.exe"
+if not exist "%EXE_PATH%" set "EXE_PATH=%SCRIPT_DIR%..\exe\NDWhatsAppGateway_v17.exe"
+if not exist "%EXE_PATH%" set "EXE_PATH=%SCRIPT_DIR%..\exe\NDWhatsAppGateway_v15.exe"
+if not exist "%EXE_PATH%" set "EXE_PATH=%SCRIPT_DIR%..\exe\NDWhatsAppGateway_v14.exe"
 if not exist "%EXE_PATH%" set "EXE_PATH=%SCRIPT_DIR%..\exe\NDWhatsAppGateway_v13.exe"
 if not exist "%EXE_PATH%" set "EXE_PATH=%SCRIPT_DIR%..\exe\NDWhatsAppGateway_v12.exe"
 if not exist "%EXE_PATH%" set "EXE_PATH=%SCRIPT_DIR%..\exe\NDWhatsAppGateway_v11.exe"

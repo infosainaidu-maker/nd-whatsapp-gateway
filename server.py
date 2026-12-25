@@ -14,7 +14,9 @@ import shutil
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 from datetime import datetime, timezone
 from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -24,12 +26,20 @@ from typing import Any
 from config import (
     ADMIN_SESSION_TTL_HOURS,
     ALLOW_CORS_ORIGINS,
+    ALLOWED_GITHUB_LOGIN,
     APP_NAME,
     APP_VERSION,
     BRAND_NAME,
+    DEVICE_UNLOCK_ENABLED,
+    GITHUB_CLIENT_ID,
+    GITHUB_CLIENT_SECRET,
+    GITHUB_OAUTH_ENABLED,
+    GITHUB_REDIRECT_URI,
+    IS_FROZEN_EXE,
     MAX_BODY_BYTES,
     PUBLIC_BASE_URL,
     STATIC_DIR,
+    UNLOCK_CODE_HASH,
 )
 from database import Database, utc_now_iso
 from doc_utils import generate_bulk_template_xlsx, generate_invoice_pdf, parse_bulk_file
@@ -48,6 +58,8 @@ from security import (
 from whatsapp_service import WhatsAppWebService
 
 SESSION_COOKIE_NAME = "nd_wa_session"
+DEVICE_UNLOCK_COOKIE = "nd_device_unlocked"
+OAUTH_STATE_COOKIE = "nd_oauth_state"
 
 mimetypes.add_type("text/javascript", ".js")
 mimetypes.add_type("text/css", ".css")
@@ -183,22 +195,59 @@ def make_handler(ctx: GatewayContext):
             except Exception:
                 return None, "Malformed JSON payload."
 
+        def _cookie_value(self, name: str) -> str | None:
+            cookie_hdr = self.headers.get("Cookie", "")
+            if not cookie_hdr:
+                return None
+            c = cookies.SimpleCookie()
+            try:
+                c.load(cookie_hdr)
+                if name in c:
+                    return c[name].value
+            except Exception:
+                return None
+            return None
+
+        def _is_https(self) -> bool:
+            proto = (self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+            return proto == "https" or PUBLIC_BASE_URL.lower().startswith("https://")
+
+        def _redirect(self, location: str, extra_headers: list[tuple[str, str]] | None = None) -> None:
+            self.send_response(302)
+            self.send_header("Location", location)
+            self.send_header("Cache-Control", "no-store")
+            if extra_headers:
+                for k, v in extra_headers:
+                    self.send_header(k, v)
+            self.end_headers()
+
+        def _oauth_redirect_uri(self) -> str:
+            if GITHUB_REDIRECT_URI:
+                return GITHUB_REDIRECT_URI
+            configured = (ctx.db.get_setting("gateway_base_url", "") or PUBLIC_BASE_URL).strip().rstrip("/")
+            if configured:
+                origin = configured[:-7] if configured.endswith("/api/v1") else configured
+                return f"{origin}/api/admin/auth/github/callback"
+            host = self.headers.get("Host", "localhost:8787")
+            proto = "https" if self._is_https() else "http"
+            return f"{proto}://{host}/api/admin/auth/github/callback"
+
+        def _is_device_unlocked(self) -> bool:
+            if not DEVICE_UNLOCK_ENABLED:
+                return True
+            cookie_val = (self._cookie_value(DEVICE_UNLOCK_COOKIE) or "").strip()
+            if not cookie_val:
+                return False
+            expected = hmac.new(UNLOCK_CODE_HASH.encode("utf-8"), b"nd-device-unlock-v1", "sha256").hexdigest()
+            return hmac.compare_digest(cookie_val, expected)
+
         def _extract_session_token(self) -> str | None:
             auth = self.headers.get("Authorization", "")
             if auth.lower().startswith("bearer "):
                 tok = auth[7:].strip()
                 if tok and not tok.startswith("ndwhatsapp_") and not tok.startswith("ND_LIVE_"):
                     return tok
-            cookie_hdr = self.headers.get("Cookie", "")
-            if cookie_hdr:
-                c = cookies.SimpleCookie()
-                try:
-                    c.load(cookie_hdr)
-                    if SESSION_COOKIE_NAME in c:
-                        return c[SESSION_COOKIE_NAME].value
-                except Exception:
-                    pass
-            return None
+            return self._cookie_value(SESSION_COOKIE_NAME)
 
         def _require_admin(self) -> dict[str, Any] | None:
             token = self._extract_session_token()
@@ -805,11 +854,60 @@ def make_handler(ctx: GatewayContext):
                 has_admin = ctx.db.has_admin()
                 token = self._extract_session_token()
                 admin = ctx.db.get_session_admin(hash_token(token)) if token else None
+                device_unlocked = self._is_device_unlocked()
+                locked = DEVICE_UNLOCK_ENABLED and (not device_unlocked) and (admin is None)
+                if locked:
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "needs_device_unlock": True,
+                            "device_unlocked": False,
+                            "authenticated": False,
+                        },
+                    )
+                    return
+                # Local Windows EXE bypasses GitHub Sign-In after unlock code
+                if IS_FROZEN_EXE and admin is None:
+                    local_admin = ctx.db.get_admin_by_username("local_owner")
+                    if not local_admin:
+                        import secrets as _secrets
+                        local_admin = ctx.db.create_admin("local_owner", "Owner", hash_password(_secrets.token_urlsafe(32)))
+                    raw_tok, tok_hash = generate_session_token()
+                    ctx.db.create_session(local_admin["id"], tok_hash, ADMIN_SESSION_TTL_HOURS, self._client_ip(), self.headers.get("User-Agent", ""))
+                    sess_cookie = f"{SESSION_COOKIE_NAME}={raw_tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age={ADMIN_SESSION_TTL_HOURS * 3600}"
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "needs_device_unlock": False,
+                            "device_unlocked": True,
+                            "github_oauth_enabled": False,
+                            "github_only": False,
+                            "needs_setup": False,
+                            "authenticated": True,
+                            "admin": {
+                                "id": local_admin["id"],
+                                "username": local_admin["username"],
+                                "full_name": local_admin["full_name"],
+                            },
+                            "brand": BRAND_NAME,
+                            "app_name": APP_NAME,
+                            "version": APP_VERSION,
+                            "meta_cloud_required": False,
+                        },
+                        extra_headers={"Set-Cookie": sess_cookie},
+                    )
+                    return
                 self._send_json(
                     200,
                     {
                         "ok": True,
-                        "needs_setup": not has_admin,
+                        "needs_device_unlock": False,
+                        "device_unlocked": device_unlocked,
+                        "github_oauth_enabled": GITHUB_OAUTH_ENABLED,
+                        "github_only": True,
+                        "needs_setup": False,
                         "authenticated": admin is not None,
                         "admin": admin,
                         "brand": BRAND_NAME,
@@ -820,7 +918,174 @@ def make_handler(ctx: GatewayContext):
                 )
                 return
 
+            if path == "/api/admin/auth/unlock" and method == "POST":
+                if not DEVICE_UNLOCK_ENABLED:
+                    self._send_json(200, {"ok": True, "unlocked": True})
+                    return
+                data, err = self._read_json()
+                if err or data is None:
+                    self._send_json(400, {"ok": False, "error": "invalid_json", "message": "Invalid request."})
+                    return
+                candidate = str(data.get("code", "")).strip()
+                candidate_hash = hash_token(candidate)
+                if not candidate or not hmac.compare_digest(candidate_hash, UNLOCK_CODE_HASH):
+                    self._send_json(403, {"ok": False, "error": "invalid_code", "message": "Access denied."})
+                    return
+                device_sig = hmac.new(UNLOCK_CODE_HASH.encode("utf-8"), b"nd-device-unlock-v1", "sha256").hexdigest()
+                secure_flag = "; Secure" if self._is_https() else ""
+                cookie = f"{DEVICE_UNLOCK_COOKIE}={device_sig}; Path=/; HttpOnly; SameSite=Lax; Max-Age=315360000{secure_flag}"
+                if IS_FROZEN_EXE:
+                    # Local Windows EXE: unlock code logs directly into dashboard (no GitHub Sign-In required)
+                    local_admin = ctx.db.get_admin_by_username("local_owner")
+                    if not local_admin:
+                        import secrets as _secrets
+                        local_admin = ctx.db.create_admin("local_owner", "Owner", hash_password(_secrets.token_urlsafe(32)))
+                    else:
+                        ctx.db.update_admin_login(local_admin["id"])
+                    raw_tok, tok_hash = generate_session_token()
+                    ctx.db.create_session(local_admin["id"], tok_hash, ADMIN_SESSION_TTL_HOURS, self._client_ip(), self.headers.get("User-Agent", ""))
+                    sess_cookie = f"{SESSION_COOKIE_NAME}={raw_tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age={ADMIN_SESSION_TTL_HOURS * 3600}{secure_flag}"
+                    raw = json.dumps({"ok": True, "unlocked": True, "authenticated": True}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self._set_common_headers(is_api=True)
+                    self.send_header("Set-Cookie", cookie)
+                    self.send_header("Set-Cookie", sess_cookie)
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                self._send_json(
+                    200,
+                    {"ok": True, "unlocked": True},
+                    extra_headers={"Set-Cookie": cookie},
+                )
+                return
+
+            if path == "/api/admin/auth/github/start" and method == "GET":
+                if not GITHUB_OAUTH_ENABLED:
+                    self._redirect("/?auth_error=github_not_configured")
+                    return
+                if not self._is_device_unlocked():
+                    self._redirect("/?auth_error=device_locked")
+                    return
+                import secrets as _secrets
+                oauth_state = _secrets.token_urlsafe(24)
+                redirect_uri = self._oauth_redirect_uri()
+                params = urllib.parse.urlencode(
+                    {
+                        "client_id": GITHUB_CLIENT_ID,
+                        "redirect_uri": redirect_uri,
+                        "scope": "read:user user:email",
+                        "state": oauth_state,
+                    }
+                )
+                secure_flag = "; Secure" if self._is_https() else ""
+                state_cookie = f"{OAUTH_STATE_COOKIE}={oauth_state}; Path=/; HttpOnly; SameSite=Lax; Max-Age=600{secure_flag}"
+                self._redirect(
+                    f"https://github.com/login/oauth/authorize?{params}",
+                    extra_headers=[("Set-Cookie", state_cookie)],
+                )
+                return
+
+            if path == "/api/admin/auth/github/callback" and method == "GET":
+                if not GITHUB_OAUTH_ENABLED:
+                    self._redirect("/?auth_error=github_not_configured")
+                    return
+                if not self._is_device_unlocked():
+                    self._redirect("/?auth_error=device_locked")
+                    return
+                err_param = (query.get("error") or [""])[0].strip()
+                if err_param:
+                    self._redirect(f"/?auth_error={urllib.parse.quote(err_param)}")
+                    return
+                code = (query.get("code") or [""])[0].strip()
+                returned_state = (query.get("state") or [""])[0].strip()
+                expected_state = self._cookie_value(OAUTH_STATE_COOKIE) or ""
+                if not code or not returned_state or not expected_state or not hmac.compare_digest(returned_state, expected_state):
+                    self._redirect("/?auth_error=invalid_oauth_state")
+                    return
+                try:
+                    token_data = urllib.parse.urlencode(
+                        {
+                            "client_id": GITHUB_CLIENT_ID,
+                            "client_secret": GITHUB_CLIENT_SECRET,
+                            "code": code,
+                            "redirect_uri": self._oauth_redirect_uri(),
+                        }
+                    ).encode("utf-8")
+                    tok_req = urllib.request.Request(
+                        "https://github.com/login/oauth/access_token",
+                        data=token_data,
+                        headers={
+                            "Content-Type": "application/x-www-form-urlencoded",
+                            "Accept": "application/json",
+                            "User-Agent": "ND-WhatsApp-Gateway",
+                        },
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(tok_req, timeout=15) as resp:
+                        tok_json = json.loads(resp.read().decode("utf-8"))
+                    access_token = tok_json.get("access_token", "")
+                    if not access_token:
+                        self._redirect("/?auth_error=token_exchange_failed")
+                        return
+
+                    info_req = urllib.request.Request(
+                        "https://api.github.com/user",
+                        headers={
+                            "Authorization": f"Bearer {access_token}",
+                            "Accept": "application/vnd.github+json",
+                            "User-Agent": "ND-WhatsApp-Gateway",
+                        },
+                    )
+                    with urllib.request.urlopen(info_req, timeout=15) as resp:
+                        profile = json.loads(resp.read().decode("utf-8"))
+
+                    gh_login = str(profile.get("login", "")).strip().lower()
+                    full_name = str(profile.get("name") or gh_login or "Owner").strip()
+                    if not gh_login:
+                        self._redirect("/?auth_error=github_auth_failed")
+                        return
+
+                    # Single-owner lock: allow ONLY the configured GitHub account (or first verified login)
+                    allowed_login = (ALLOWED_GITHUB_LOGIN or ctx.db.get_setting("allowed_github_login", "")).strip().lower()
+                    if allowed_login and gh_login != allowed_login:
+                        self._redirect("/?auth_error=unauthorized_github_account")
+                        return
+                    if not allowed_login:
+                        ctx.db.set_settings({"allowed_github_login": gh_login})
+
+                    admin = ctx.db.get_admin_by_username(gh_login)
+                    if not admin:
+                        import secrets as _secrets
+                        admin = ctx.db.create_admin(gh_login, full_name, hash_password(_secrets.token_urlsafe(32)))
+                    else:
+                        ctx.db.update_admin_login(admin["id"])
+
+                    raw_tok, tok_hash = generate_session_token()
+                    ctx.db.create_session(
+                        admin["id"],
+                        tok_hash,
+                        ADMIN_SESSION_TTL_HOURS,
+                        self._client_ip(),
+                        self.headers.get("User-Agent", ""),
+                    )
+                    secure_flag = "; Secure" if self._is_https() else ""
+                    sess_cookie = (
+                        f"{SESSION_COOKIE_NAME}={raw_tok}; Path=/; HttpOnly; SameSite=Lax; "
+                        f"Max-Age={ADMIN_SESSION_TTL_HOURS * 3600}{secure_flag}"
+                    )
+                    clear_state = f"{OAUTH_STATE_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{secure_flag}"
+                    self._redirect("/", extra_headers=[("Set-Cookie", sess_cookie), ("Set-Cookie", clear_state)])
+                except Exception:
+                    self._redirect("/?auth_error=github_auth_failed")
+                return
+
             if path == "/api/admin/auth/setup" and method == "POST":
+                if GITHUB_OAUTH_ENABLED or DEVICE_UNLOCK_ENABLED:
+                    self._send_json(403, {"ok": False, "error": "auth_locked", "message": "Direct setup is disabled."})
+                    return
                 if ctx.db.has_admin():
                     self._send_json(403, {"ok": False, "error": "already_initialized", "message": "Admin account already exists. Please log in."})
                     return
