@@ -736,6 +736,9 @@ class WhatsAppWebService:
                 'div[data-testid="media-editor-container"]',
                 'div[role="dialog"] button[aria-label="Send"]',
                 'div[role="dialog"] div[role="button"][aria-label="Send"]',
+                # Dialog-scoped send icons (WhatsApp Web preview overlay green button)
+                'div[role="dialog"] span[data-icon="wds-ic-send-filled"]',
+                'div[role="dialog"] span[data-icon="send"]',
             ]
             for sel in preview_selectors:
                 try:
@@ -786,6 +789,12 @@ class WhatsAppWebService:
         def _click_bottom_right_send(wait_seconds: float = 10.0) -> bool:
             """Find the bottom-rightmost visible Send button and click it with a real mouse event."""
             sels = [
+                # Preview overlay Send buttons (WhatsApp Web media/document preview) — try these first
+                'div[role="dialog"] button[aria-label="Send"]',
+                'div[role="dialog"] div[role="button"][aria-label="Send"]',
+                'div[role="dialog"] span[data-icon="wds-ic-send-filled"]',
+                'div[role="dialog"] span[data-icon="send"]',
+                # Regular footer Send buttons (fallback)
                 'div[role="button"][aria-label="Send"]',
                 'button[aria-label="Send"]',
                 '[aria-label="Send"]',
@@ -1245,11 +1254,22 @@ class WhatsAppWebService:
                                 pass
                             confirmed = True
                             break
-                    if not retried and (confirm_deadline - time.monotonic()) < 12.0:
+                    # If preview still open and we haven't retried yet, retry click immediately
+                    # instead of waiting until the last 6 seconds (prevents "stuck" behavior)
+                    if not retried and _has_media_preview(filename):
                         retried = True
-                        if _has_media_preview(filename):
-                            _click_bottom_right_send(wait_seconds=4.0)
-                            page.keyboard.press("Enter")
+                        if _click_bottom_right_send(wait_seconds=4.0):
+                            time.sleep(0.5)
+                        page.keyboard.press("Enter")
+                        time.sleep(0.5)
+                        # Re-check immediately after retry
+                        if _count_outgoing_messages() > before_out:
+                            confirmed = True
+                            break
+                        if not _has_media_preview(filename):
+                            confirmed = True
+                            break
+                        continue
                     time.sleep(0.5)
 
                 if not confirmed:
