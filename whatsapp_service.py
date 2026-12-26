@@ -1255,7 +1255,7 @@ class WhatsAppWebService:
                             confirmed = True
                             break
                     # If preview still open and we haven't retried yet, retry click immediately
-                    # instead of waiting until the last 6 seconds (prevents "stuck" behavior)
+                    # instead of waiting until the last seconds (prevents "stuck" / "shows sent but not sent" issue)
                     if not retried and _has_media_preview(filename):
                         retried = True
                         if _click_bottom_right_send(wait_seconds=4.0):
