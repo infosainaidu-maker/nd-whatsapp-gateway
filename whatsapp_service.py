@@ -1228,9 +1228,12 @@ class WhatsAppWebService:
                         page.keyboard.press("Enter")
 
                 # 6. STRICT verification: require a NEW outgoing message bubble OR closed preview with filename
-                confirm_deadline = time.monotonic() + 18.0
+                # v24: Extended 30s confirmation window with structured retries to capture messages
+                # that take extra time to render in WhatsApp Web, while failing fast for truly broken sends.
+                confirm_deadline = time.monotonic() + 30.0
                 confirmed = False
                 retried = False
+                retry_ticks = 0
                 while time.monotonic() < confirm_deadline:
                     if _count_outgoing_messages() > before_out:
                         confirmed = True
@@ -1258,6 +1261,8 @@ class WhatsAppWebService:
                     # instead of waiting until the last seconds (prevents "stuck" / "shows sent but not sent" issue)
                     if not retried and _has_media_preview(filename):
                         retried = True
+                        retry_ticks += 1
+                        self._add_event("info", f"v24: First Send retry attempt #{retry_ticks} at {retry_ticks}s mark")
                         if _click_bottom_right_send(wait_seconds=4.0):
                             time.sleep(0.5)
                         page.keyboard.press("Enter")
@@ -1269,6 +1274,20 @@ class WhatsAppWebService:
                         if not _has_media_preview(filename):
                             confirmed = True
                             break
+                        # Second retry at ~20s if still stuck after first retry
+                        if retry_ticks >= 1 and _has_media_preview(filename) and time.monotonic() < confirm_deadline - 5.0:
+                            self._add_event("info", "v24: Second Send retry attempt at ~20s mark")
+                            retry_ticks += 1
+                            if _click_bottom_right_send(wait_seconds=4.0):
+                                time.sleep(0.5)
+                            page.keyboard.press("Enter")
+                            time.sleep(0.5)
+                            if _count_outgoing_messages() > before_out:
+                                confirmed = True
+                                break
+                            if not _has_media_preview(filename):
+                                confirmed = True
+                                break
                         continue
                     time.sleep(0.5)
 
