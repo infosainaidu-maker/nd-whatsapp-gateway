@@ -8,7 +8,7 @@ from pathlib import Path
 
 APP_NAME = "ND WhatsApp Gateway"
 BRAND_NAME = "NAIDU DIGITAL"
-APP_VERSION = "2.0.4"
+APP_VERSION = "2.0.5"
 
 
 def get_bundle_dir() -> Path:

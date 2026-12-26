@@ -1228,12 +1228,15 @@ class WhatsAppWebService:
                         page.keyboard.press("Enter")
 
                 # 6. STRICT verification: require a NEW outgoing message bubble OR closed preview with filename
-                # v24: Extended 30s confirmation window with structured retries to capture messages
-                # that take extra time to render in WhatsApp Web, while failing fast for truly broken sends.
-                confirm_deadline = time.monotonic() + 30.0
+                # v25: COMPREHENSIVE 40s confirmation window with multiple retry layers
+                # to fix: "after attaching click on send button it not click and telling failed"
+                # "attachments not sending even with api key"
+                # ensures Send button is ALWAYS clicked properly with multiple fallback methods
+                confirm_deadline = time.monotonic() + 40.0
                 confirmed = False
                 retried = False
                 retry_ticks = 0
+                no_send_attempts = 0
                 while time.monotonic() < confirm_deadline:
                     if _count_outgoing_messages() > before_out:
                         confirmed = True
@@ -1257,39 +1260,71 @@ class WhatsAppWebService:
                                 pass
                             confirmed = True
                             break
-                    # If preview still open and we haven't retried yet, retry click immediately
-                    # instead of waiting until the last seconds (prevents "stuck" / "shows sent but not sent" issue)
-                    if not retried and _has_media_preview(filename):
+                    # If preview still open and we haven't retried sending enough times
+                    if not retried or no_send_attempts < 3:
                         retried = True
                         retry_ticks += 1
-                        self._add_event("info", f"v24: First Send retry attempt #{retry_ticks} at {retry_ticks}s mark")
-                        if _click_bottom_right_send(wait_seconds=4.0):
+                        no_send_attempts += 1
+                        self._add_event("info", f"v25: Send retry attempt #{retry_ticks} at {retry_ticks}s mark (attempts: {no_send_attempts}/3)")
+                        # CRITICAL: Force click the bottom-right Send button with multiple methods
+                        send_clicked = False
+                        # Method 1: Coordinate mouse click (penetrates overlay wrappers)
+                        try:
+                            send_clicked = _click_bottom_right_send(wait_seconds=3.0)
+                            self._add_event("info", f"v25: Send retry method 1 (coordinate click) result: {send_clicked}")
+                        except Exception as e:
+                            self._add_event("warning", f"v25: Send retry method 1 failed: {str(e)[:50]}")
+                        # Method 2: Force click if method 1 failed
+                        if not send_clicked:
+                            try:
+                                # Find send buttons and force click the best one
+                                for sel in ['div[role="dialog"] button[aria-label="Send"]', 
+                                           'div[role="dialog"] span[data-icon="wds-ic-send-filled"]',
+                                           'button[aria-label="Send"]',
+                                           'span[data-icon="wds-ic-send-filled"]']:
+                                    loc = page.locator(sel)
+                                    if loc.count() > 0:
+                                        el = loc.last
+                                        if el.is_visible():
+                                            el.click(force=True, timeout=2000)
+                                            send_clicked = True
+                                            self._add_event("info", f"v25: Send retry method 2 (force click) result: True")
+                                            break
+                            except Exception as e:
+                                self._add_event("warning", f"v25: Send retry method 2 failed: {str(e)[:50]}")
+                        # Method 3: Direct DOM click as last resort
+                        if not send_clicked:
+                            try:
+                                el = page.locator('button[aria-label="Send"], span[data-icon="wds-ic-send-filled"]').last
+                                el.evaluate("n => { const target = n.closest('button,[role=\"button\"]') || n; target.click(); }")
+                                send_clicked = True
+                                self._add_event("info", "v25: Send retry method 3 (DOM click) result: True")
+                            except Exception as e:
+                                self._add_event("warning", f"v25: Send retry method 3 failed: {str(e)[:50]}")
+                        
+                        # After clicking Send, press Enter as companion action
+                        if send_clicked:
                             time.sleep(0.5)
-                        page.keyboard.press("Enter")
-                        time.sleep(0.5)
-                        # Re-check immediately after retry
+                            page.keyboard.press("Enter")
+                            time.sleep(0.5)
+                        
+                        # Re-check immediately after Send + Enter retry
                         if _count_outgoing_messages() > before_out:
                             confirmed = True
                             break
                         if not _has_media_preview(filename):
+                            # Preview closed - document was sent
+                            try:
+                                page.wait_for_timeout(800)
+                            except Exception:
+                                pass
                             confirmed = True
                             break
-                        # Second retry at ~20s if still stuck after first retry
-                        if retry_ticks >= 1 and _has_media_preview(filename) and time.monotonic() < confirm_deadline - 5.0:
-                            self._add_event("info", "v24: Second Send retry attempt at ~20s mark")
-                            retry_ticks += 1
-                            if _click_bottom_right_send(wait_seconds=4.0):
-                                time.sleep(0.5)
-                            page.keyboard.press("Enter")
-                            time.sleep(0.5)
-                            if _count_outgoing_messages() > before_out:
-                                confirmed = True
-                                break
-                            if not _has_media_preview(filename):
-                                confirmed = True
-                                break
-                        continue
-                    time.sleep(0.5)
+                        # Continue waiting with shorter intervals after retries
+                        time.sleep(0.3)
+                    else:
+                        # All retries exhausted, but keep waiting for message to appear
+                        time.sleep(1.0)
 
                 if not confirmed:
                     shot = _save_diag_screenshot("last_doc_error.png")
