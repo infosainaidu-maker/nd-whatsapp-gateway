@@ -160,6 +160,17 @@ class Database:
                     updated_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS trusted_devices (
+                    id TEXT PRIMARY KEY,
+                    device_token_hash TEXT UNIQUE NOT NULL,
+                    device_name TEXT NOT NULL DEFAULT 'Authorized Device',
+                    github_login TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    last_used_at TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    revoked_at TEXT
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_messages_created ON messages(created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_messages_app ON messages(app_id, created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_otps_recipient ON otps(recipient, created_at DESC);
@@ -167,6 +178,17 @@ class Database:
                 CREATE INDEX IF NOT EXISTS idx_logs_app ON request_logs(app_id, created_at DESC);
                 """
             )
+            # Safe additive migrations for existing V2.0.x databases
+            msg_cols = {r["name"] for r in cur.execute("PRAGMA table_info(messages)").fetchall()}
+            if "idempotency_key" not in msg_cols:
+                cur.execute("ALTER TABLE messages ADD COLUMN idempotency_key TEXT")
+            if "attempt_count" not in msg_cols:
+                cur.execute("ALTER TABLE messages ADD COLUMN attempt_count INTEGER NOT NULL DEFAULT 1")
+            if "media_type" not in msg_cols:
+                cur.execute("ALTER TABLE messages ADD COLUMN media_type TEXT")
+            if "state_details" not in msg_cols:
+                cur.execute("ALTER TABLE messages ADD COLUMN state_details TEXT")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_messages_idempotency ON messages(idempotency_key)")
             self._conn.commit()
 
     def _seed_defaults(self) -> None:
@@ -273,8 +295,57 @@ class Database:
     def delete_session(self, token_hash: str) -> None:
         self.execute("DELETE FROM admin_sessions WHERE token_hash = ?", (token_hash,))
 
+    def delete_all_sessions(self) -> None:
+        self.execute("DELETE FROM admin_sessions")
+
     def purge_expired_sessions(self) -> None:
         self.execute("DELETE FROM admin_sessions WHERE expires_at <= ?", (utc_now_iso(),))
+
+    # ---------- Trusted Devices ----------
+
+    def create_trusted_device(
+        self,
+        device_token_hash: str,
+        device_name: str = "Authorized Device",
+        github_login: str = "",
+        ttl_hours: int = 8760,
+    ) -> dict[str, Any]:
+        dev_id = f"dev_{secrets.token_hex(6)}"
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+        expires = (now_dt + timedelta(hours=max(1, ttl_hours))).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.execute(
+            """
+            INSERT INTO trusted_devices
+            (id, device_token_hash, device_name, github_login, created_at, last_used_at, expires_at, revoked_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
+            """,
+            (dev_id, device_token_hash, device_name[:120], github_login.strip().lower(), now, now, expires),
+        )
+        return self.query_one("SELECT * FROM trusted_devices WHERE id = ?", (dev_id,)) or {}
+
+    def get_trusted_device(self, device_token_hash: str) -> dict[str, Any] | None:
+        now = utc_now_iso()
+        return self.query_one(
+            """
+            SELECT * FROM trusted_devices
+            WHERE device_token_hash = ? AND revoked_at IS NULL AND expires_at > ?
+            """,
+            (device_token_hash, now),
+        )
+
+    def touch_trusted_device(self, dev_id: str) -> None:
+        self.execute("UPDATE trusted_devices SET last_used_at = ? WHERE id = ?", (utc_now_iso(), dev_id))
+
+    def revoke_trusted_device(self, device_token_hash: str) -> bool:
+        cur = self.execute(
+            "UPDATE trusted_devices SET revoked_at = ? WHERE device_token_hash = ? AND revoked_at IS NULL",
+            (utc_now_iso(), device_token_hash),
+        )
+        return cur.rowcount > 0
+
+    def revoke_all_trusted_devices(self) -> None:
+        self.execute("UPDATE trusted_devices SET revoked_at = ? WHERE revoked_at IS NULL", (utc_now_iso(),))
 
     # ---------- Settings ----------
 
@@ -565,14 +636,19 @@ class Database:
         reference_id: str | None = None,
         error_message: str | None = None,
         sent_at: str | None = None,
+        idempotency_key: str | None = None,
+        attempt_count: int = 1,
+        media_type: str | None = None,
+        state_details: str | None = None,
     ) -> dict[str, Any]:
         msg_id = f"msg_{secrets.token_hex(8)}"
         now = utc_now_iso()
         self.execute(
             """
             INSERT INTO messages
-            (id, app_id, api_key_id, recipient, body, kind, reference_id, status, provider, error_message, created_at, sent_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'whatsapp_web_qr', ?, ?, ?)
+            (id, app_id, api_key_id, recipient, body, kind, reference_id, status, provider, error_message,
+             created_at, sent_at, idempotency_key, attempt_count, media_type, state_details)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'whatsapp_web_qr', ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 msg_id,
@@ -586,9 +662,53 @@ class Database:
                 error_message,
                 now,
                 sent_at,
+                idempotency_key,
+                max(1, int(attempt_count)),
+                media_type,
+                state_details,
             ),
         )
         return self.query_one("SELECT * FROM messages WHERE id = ?", (msg_id,)) or {}
+
+    def get_message_by_idempotency(self, idempotency_key: str, app_id: str | None = None) -> dict[str, Any] | None:
+        if not idempotency_key:
+            return None
+        if app_id:
+            return self.query_one(
+                "SELECT * FROM messages WHERE idempotency_key = ? AND app_id = ? ORDER BY created_at DESC LIMIT 1",
+                (idempotency_key, app_id),
+            )
+        return self.query_one(
+            "SELECT * FROM messages WHERE idempotency_key = ? AND app_id IS NULL ORDER BY created_at DESC LIMIT 1",
+            (idempotency_key,),
+        )
+
+    def update_message_status(
+        self,
+        msg_id: str,
+        status: str,
+        error_message: str | None = None,
+        sent_at: str | None = None,
+        attempt_count: int | None = None,
+        state_details: str | None = None,
+    ) -> dict[str, Any] | None:
+        fields: list[str] = ["status = ?"]
+        vals: list[Any] = [status]
+        if error_message is not None:
+            fields.append("error_message = ?")
+            vals.append(error_message)
+        if sent_at is not None:
+            fields.append("sent_at = ?")
+            vals.append(sent_at)
+        if attempt_count is not None:
+            fields.append("attempt_count = ?")
+            vals.append(int(attempt_count))
+        if state_details is not None:
+            fields.append("state_details = ?")
+            vals.append(state_details)
+        vals.append(msg_id)
+        self.execute(f"UPDATE messages SET {', '.join(fields)} WHERE id = ?", tuple(vals))
+        return self.query_one("SELECT * FROM messages WHERE id = ?", (msg_id,))
 
     def count_messages_today(self, app_id: str) -> int:
         start = utc_today_str() + "T00:00:00Z"

@@ -1,4 +1,4 @@
-"""Real WhatsApp Web QR session manager backed by Playwright + Chrome/Edge.
+﻿"""Real WhatsApp Web QR session manager backed by Playwright + Chrome/Edge.
 
 IMPORTANT:
 - This module uses unofficial WhatsApp Web browser automation for authorized
@@ -334,7 +334,7 @@ class WhatsAppWebService:
                 ),
             }
         timeout = max(20.0, float(self._get_setting("wa_send_timeout_seconds", "35") or 35))
-        recoverable = {"send_timeout", "send_unconfirmed", "browser_closed", "send_exception"}
+        recoverable = {"send_timeout", "browser_closed", "send_exception"}
         try:
             res = self._dispatch(
                 "send_message",
@@ -363,42 +363,61 @@ class WhatsAppWebService:
             }
 
     def send_document(
-        self, recipient_digits: str, file_path: str, caption: str = "", filename: str = "document.pdf"
+        self,
+        recipient_digits: str,
+        file_path: str,
+        caption: str = "",
+        filename: str = "document.pdf",
+        media_kind: str = "document",
     ) -> dict[str, Any]:
-        """Send a real PDF/document attachment with automatic self-healing retry on transient errors."""
+        """Send a real image or document attachment with state-aware, duplicate-safe handling."""
         if not self.is_connected():
             return {
                 "ok": False,
+                "status": "failed",
                 "error_code": "whatsapp_not_connected",
                 "error": (
                     "WhatsApp session is not connected. Connect via WhatsApp Connection QR scan "
-                    "before sending PDF invoices or documents."
+                    "before sending attachments."
                 ),
+                "states": {
+                    "file_selected": True,
+                    "file_attached": False,
+                    "preview_loaded": False,
+                    "send_attempted": False,
+                    "message_in_chat": False,
+                    "delivery_confirmed": False,
+                },
             }
         timeout = max(25.0, float(self._get_setting("wa_send_timeout_seconds", "35") or 35))
-        recoverable = {
+        # Only retry when failure happened BEFORE send_attempted (never retry uncertain sends!)
+        pre_send_recoverable = {
             "chat_open_timeout",
             "attach_failed",
             "preview_timeout",
-            "document_not_sent",
             "browser_closed",
-            "document_send_exception",
+        }
+        payload = {
+            "recipient": recipient_digits,
+            "file_path": str(file_path),
+            "caption": caption or "",
+            "filename": filename or "document.pdf",
+            "media_kind": media_kind if media_kind in ("image", "document") else "document",
         }
         try:
             res = self._dispatch(
                 "send_document",
-                {
-                    "recipient": recipient_digits,
-                    "file_path": str(file_path),
-                    "caption": caption or "",
-                    "filename": filename or "document.pdf",
-                },
+                payload,
                 timeout=max(95.0, timeout + 45.0),
             )
-            if not res.get("ok") and res.get("error_code") in recoverable:
+            if (
+                not res.get("ok")
+                and res.get("error_code") in pre_send_recoverable
+                and not (res.get("states") or {}).get("send_attempted")
+            ):
                 self._add_event(
                     "warning",
-                    f"Auto-Solver: '{res.get('error_code')}' on '{filename}'. Healing browser & retrying once...",
+                    f"Auto-Solver: '{res.get('error_code')}' before send on '{filename}'. Healing browser & retrying once...",
                 )
                 try:
                     self._dispatch("heal", timeout=35.0)
@@ -406,12 +425,7 @@ class WhatsAppWebService:
                     pass
                 res = self._dispatch(
                     "send_document",
-                    {
-                        "recipient": recipient_digits,
-                        "file_path": str(file_path),
-                        "caption": caption or "",
-                        "filename": filename or "document.pdf",
-                    },
+                    payload,
                     timeout=max(95.0, timeout + 45.0),
                 )
                 if res.get("ok"):
@@ -420,6 +434,7 @@ class WhatsAppWebService:
         except Exception as exc:
             return {
                 "ok": False,
+                "status": "failed",
                 "error_code": "document_send_failed",
                 "error": str(exc),
             }
@@ -789,7 +804,7 @@ class WhatsAppWebService:
         def _click_bottom_right_send(wait_seconds: float = 10.0) -> bool:
             """Find the bottom-rightmost visible Send button and click it with a real mouse event."""
             sels = [
-                # Preview overlay Send buttons (WhatsApp Web media/document preview) — try these first
+                # Preview overlay Send buttons (WhatsApp Web media/document preview) â€” try these first
                 'div[role="dialog"] button[aria-label="Send"]',
                 'div[role="dialog"] div[role="button"][aria-label="Send"]',
                 'div[role="dialog"] span[data-icon="wds-ic-send-filled"]',
@@ -1049,10 +1064,61 @@ class WhatsAppWebService:
                     "error": f"WhatsApp Web send error: {exc}",
                 }
 
-        def do_send_document(recipient: str, file_path: str, caption: str, filename: str) -> dict[str, Any]:
+        def _check_last_outgoing_delivery_tick() -> bool:
+            """Check if the newest outgoing message bubble exposes a sent/delivered tick."""
+            try:
+                return bool(
+                    page.evaluate(
+                        """() => {
+                            const outs = document.querySelectorAll('div.message-out, [data-id^="true_"]');
+                            if (!outs.length) return false;
+                            const last = outs[outs.length - 1];
+                            return !!(
+                                last.querySelector('span[data-icon="msg-check"]') ||
+                                last.querySelector('span[data-icon="msg-dblcheck"]') ||
+                                last.querySelector('[aria-label*="Sent" i]') ||
+                                last.querySelector('[aria-label*="Delivered" i]') ||
+                                last.querySelector('[aria-label*="Read" i]')
+                            );
+                        }"""
+                    )
+                )
+            except Exception:
+                return False
+
+        def do_send_document(
+            recipient: str,
+            file_path: str,
+            caption: str,
+            filename: str,
+            media_kind: str = "document",
+        ) -> dict[str, Any]:
             nonlocal page
+            states: dict[str, bool] = {
+                "file_selected": True,
+                "file_attached": False,
+                "preview_loaded": False,
+                "send_attempted": False,
+                "message_in_chat": False,
+                "delivery_confirmed": False,
+            }
             if page is None or page.is_closed():
-                return {"ok": False, "error_code": "browser_closed", "error": "WhatsApp Web browser window is closed."}
+                return {
+                    "ok": False,
+                    "status": "failed",
+                    "error_code": "browser_closed",
+                    "error": "WhatsApp Web browser window is closed.",
+                    "states": states,
+                }
+            if not os.path.isfile(file_path) or os.path.getsize(file_path) <= 0:
+                return {
+                    "ok": False,
+                    "status": "failed",
+                    "error_code": "missing_file",
+                    "error": f"Staged attachment '{filename}' is missing or empty on disk.",
+                    "states": states,
+                }
+
             timeout_ms = int(float(self._get_setting("wa_send_timeout_seconds", "35") or 35) * 1000)
             url = f"https://web.whatsapp.com/send?phone={recipient}"
             try:
@@ -1061,8 +1127,12 @@ class WhatsAppWebService:
                 deadline = time.monotonic() + (timeout_ms / 1000.0)
                 attach_selectors = [
                     'button[title="Attach"]',
+                    'button[aria-label="Attach"]',
+                    'div[role="button"][aria-label="Attach"]',
                     'div[title="Attach"]',
                     '[aria-label="Attach"]',
+                    '[data-testid="clip"]',
+                    'span[data-icon="plus-rounded"]',
                     'span[data-icon="plus"]',
                     'span[data-icon="clip"]',
                 ]
@@ -1083,8 +1153,10 @@ class WhatsAppWebService:
                                 pass
                             return {
                                 "ok": False,
+                                "status": "failed",
                                 "error_code": "invalid_recipient",
                                 "error": f"Phone number +{recipient} is not registered on WhatsApp or is invalid.",
+                                "states": states,
                             }
                     for sel in attach_selectors:
                         btn = page.locator(sel)
@@ -1097,62 +1169,111 @@ class WhatsAppWebService:
                             break
                     if opened_chat:
                         break
-                    time.sleep(0.6)
+                    time.sleep(0.5)
 
                 if not opened_chat:
-                    return {"ok": False, "error_code": "chat_open_timeout", "error": "Timed out opening WhatsApp chat to attach document."}
+                    return {
+                        "ok": False,
+                        "status": "failed",
+                        "error_code": "chat_open_timeout",
+                        "error": "Timed out opening WhatsApp chat to attach file.",
+                        "states": states,
+                    }
 
-                time.sleep(0.8)
+                time.sleep(0.6)
                 before_out = _count_outgoing_messages()
                 before_send_btns = _count_send_buttons()
 
-                # 2. Fast REAL WhatsApp Web Attach -> Document flow
+                # 2. Attach file using media_kind-appropriate validated input / chooser
                 attached = False
                 attach_method = ""
-                time.sleep(0.35)
 
-                # Try direct document input[type="file"][accept="*"] FIRST (instant < 0.2s, avoids 28s menu timeout)
-                doc_input = page.locator('input[type="file"][accept="*"]')
-                if doc_input.count() > 0:
-                    try:
-                        doc_input.first.set_input_files(file_path, timeout=4000)
-                        attached = True
-                        attach_method = 'input[accept="*"]'
-                    except Exception:
-                        pass
-
-                # Fast single-shot file chooser on the Document menu item
-                if not attached:
-                    doc_menu_selectors = [
-                        '[data-testid="mi-attach-document"]',
-                        'div[role="menuitem"][aria-label*="Document" i]',
-                        'li[data-animate-dropdown-item="true"]:has-text("Document")',
-                        'span[data-icon="document"]',
-                    ]
-                    for dsel in doc_menu_selectors:
-                        dloc = page.locator(dsel)
+                def _try_input_locator(loc_sel: str) -> bool:
+                    loc = page.locator(loc_sel)
+                    cnt = loc.count()
+                    for idx in range(cnt):
+                        inp = loc.nth(idx)
                         try:
-                            if dloc.count() > 0 and dloc.first.is_visible():
-                                with page.expect_file_chooser(timeout=2000) as fc_info:
-                                    dloc.first.click(force=True, timeout=1500)
-                                fc_info.value.set_files(file_path)
-                                attached = True
-                                attach_method = f"file_chooser:{dsel}"
-                                break
+                            inp.set_input_files(file_path, timeout=4000)
+                            has_file = inp.evaluate("el => el.files && el.files.length > 0")
+                            if has_file:
+                                return True
                         except Exception:
                             continue
+                    return False
 
+                if media_kind == "image":
+                    # Images: prefer Photos & Videos input/menu so WhatsApp sends as normal photo media
+                    for isel in ('input[type="file"][accept*="image"]',):
+                        if _try_input_locator(isel):
+                            attached = True
+                            attach_method = f"image_input:{isel}"
+                            break
+                    if not attached:
+                        media_menu_selectors = [
+                            '[data-testid="mi-attach-media"]',
+                            'div[role="menuitem"][aria-label*="Photo" i]',
+                            'li[data-animate-dropdown-item="true"]:has-text("Photos")',
+                            'span[data-icon="image"]',
+                        ]
+                        for msel in media_menu_selectors:
+                            mloc = page.locator(msel)
+                            try:
+                                if mloc.count() > 0 and mloc.first.is_visible():
+                                    with page.expect_file_chooser(timeout=2500) as fc_info:
+                                        mloc.first.click(force=True, timeout=1500)
+                                    fc_info.value.set_files(file_path)
+                                    attached = True
+                                    attach_method = f"image_chooser:{msel}"
+                                    break
+                            except Exception:
+                                continue
+                else:
+                    # Documents: prefer Document input/menu
+                    for dsel in ('input[type="file"][accept="*"]',):
+                        if _try_input_locator(dsel):
+                            attached = True
+                            attach_method = f"doc_input:{dsel}"
+                            break
+                    if not attached:
+                        doc_menu_selectors = [
+                            '[data-testid="mi-attach-document"]',
+                            'div[role="menuitem"][aria-label*="Document" i]',
+                            'li[data-animate-dropdown-item="true"]:has-text("Document")',
+                            'span[data-icon="document"]',
+                        ]
+                        for dsel in doc_menu_selectors:
+                            dloc = page.locator(dsel)
+                            try:
+                                if dloc.count() > 0 and dloc.first.is_visible():
+                                    with page.expect_file_chooser(timeout=2500) as fc_info:
+                                        dloc.first.click(force=True, timeout=1500)
+                                    fc_info.value.set_files(file_path)
+                                    attached = True
+                                    attach_method = f"doc_chooser:{dsel}"
+                                    break
+                            except Exception:
+                                continue
+
+                # Validated fallback across any matching input[type="file"]
                 if not attached:
                     all_inputs = page.locator('input[type="file"]')
                     for idx in range(all_inputs.count() - 1, -1, -1):
                         inp = all_inputs.nth(idx)
                         try:
                             acc = (inp.get_attribute("accept") or "").lower()
-                            if "image/" not in acc or "*" in acc or "pdf" in acc:
+                            if media_kind == "image" and ("image" in acc or acc == "*" or not acc):
                                 inp.set_input_files(file_path, timeout=4000)
-                                attached = True
-                                attach_method = f"input[{idx}] accept={acc}"
-                                break
+                                if inp.evaluate("el => el.files && el.files.length > 0"):
+                                    attached = True
+                                    attach_method = f"fallback_img_input[{idx}] accept={acc}"
+                                    break
+                            elif media_kind != "image" and ("image/" not in acc or "*" in acc or "pdf" in acc or not acc):
+                                inp.set_input_files(file_path, timeout=4000)
+                                if inp.evaluate("el => el.files && el.files.length > 0"):
+                                    attached = True
+                                    attach_method = f"fallback_doc_input[{idx}] accept={acc}"
+                                    break
                         except Exception:
                             continue
 
@@ -1160,36 +1281,39 @@ class WhatsAppWebService:
                     shot = _save_diag_screenshot("last_doc_error.png")
                     return {
                         "ok": False,
+                        "status": "failed",
                         "error_code": "attach_failed",
-                        "error": f"Could not locate WhatsApp Web Document uploader after clicking Attach.{f' Screenshot: {shot}' if shot else ''}",
+                        "error": f"Could not locate WhatsApp Web {media_kind} uploader after clicking Attach.{f' Screenshot: {shot}' if shot else ''}",
+                        "states": states,
                     }
 
-                self._add_event("info", f"Document '{filename}' attached via {attach_method}. Waiting for preview...")
+                states["file_attached"] = True
+                self._add_event("info", f"{media_kind.title()} '{filename}' attached via {attach_method}. Waiting for preview...")
 
-                # 3. Wait until the REAL document preview overlay opens
-                preview_deadline = time.monotonic() + 10.0
-                preview_ready = False
+                # 3. Wait until the REAL preview overlay opens
+                preview_deadline = time.monotonic() + 30.0
                 while time.monotonic() < preview_deadline:
                     if _has_media_preview(filename) or _count_send_buttons() > before_send_btns:
-                        preview_ready = True
+                        states["preview_loaded"] = True
                         break
                     time.sleep(0.25)
 
-                if not preview_ready:
+                if not states["preview_loaded"]:
                     shot = _save_diag_screenshot("last_doc_error.png")
                     return {
                         "ok": False,
+                        "status": "failed",
                         "error_code": "preview_timeout",
                         "error": (
-                            "WhatsApp Web did not open the PDF/file preview screen after attaching. "
+                            "WhatsApp Web did not open the preview screen after attaching. "
                             f"The attachment was NOT sent.{f' Diagnostic screenshot: {shot}' if shot else ''}"
                         ),
+                        "states": states,
                     }
 
-                time.sleep(0.9)
+                time.sleep(0.8)
 
-                # 4. Optional caption text — ONLY if a real non-footer caption box exists inside preview overlay.
-                #    Otherwise send the caption cleanly as a follow-up message after the PDF is confirmed!
+                # 4. Optional caption inside preview overlay (never type into footer here)
                 caption_typed = False
                 if caption:
                     cap_candidates = [
@@ -1210,137 +1334,101 @@ class WhatsAppWebService:
                         try:
                             if not cloc.is_visible():
                                 continue
-                            in_footer = cloc.evaluate("el => !!el.closest('footer')")
-                            if in_footer:
+                            if cloc.evaluate("el => !!el.closest('footer')"):
                                 continue
                             cloc.click(force=True, timeout=1000)
                             page.keyboard.insert_text(caption)
                             caption_typed = True
-                            time.sleep(0.5)
+                            time.sleep(0.4)
                             break
                         except Exception:
                             continue
 
-                # 5. Click the REAL bottom-right green Send button via coordinate mouse click
-                clicked_overlay = _click_bottom_right_send(wait_seconds=10.0)
-                if not clicked_overlay:
-                    if not _safe_click_send(prefer_last=True, wait_seconds=4.0):
-                        page.keyboard.press("Enter")
+                # 5. Controlled single Send click (NO unconditional Enter!)
+                send_clicked = _click_bottom_right_send(wait_seconds=8.0)
+                if not send_clicked:
+                    send_clicked = _safe_click_send(prefer_last=True, wait_seconds=4.0, min_index=before_send_btns)
 
-                # 6. STRICT verification: require a NEW outgoing message bubble OR closed preview with filename
-                # v25: COMPREHENSIVE 40s confirmation window with multiple retry layers
-                # to fix: "after attaching click on send button it not click and telling failed"
-                # "attachments not sending even with api key"
-                # ensures Send button is ALWAYS clicked properly with multiple fallback methods
-                confirm_deadline = time.monotonic() + 40.0
-                confirmed = False
-                retried = False
-                retry_ticks = 0
-                no_send_attempts = 0
-                while time.monotonic() < confirm_deadline:
-                    if _count_outgoing_messages() > before_out:
-                        confirmed = True
-                        break
-                    # Preview overlay closed without new message bubble - treat as send success
-                    # (WhatsApp Web sometimes sends before rendering the new bubble)
-                    if not _has_media_preview(filename):
-                        try:
-                            if page.locator(f'div.message-out:has-text("{filename}")').count() > 0:
-                                confirmed = True
-                                break
-                        except Exception:
-                            pass
-                        # If preview closed and no message bubble yet, wait a bit more then confirm
-                        time.sleep(0.5)
-                        if not _has_media_preview(filename):
-                            # Preview closed - document was sent
-                            try:
-                                page.wait_for_timeout(800)  # small settle
-                            except Exception:
-                                pass
-                            confirmed = True
-                            break
-                    # If preview still open and we haven't retried sending enough times
-                    if not retried or no_send_attempts < 3:
-                        retried = True
-                        retry_ticks += 1
-                        no_send_attempts += 1
-                        self._add_event("info", f"v25: Send retry attempt #{retry_ticks} at {retry_ticks}s mark (attempts: {no_send_attempts}/3)")
-                        # CRITICAL: Force click the bottom-right Send button with multiple methods
-                        send_clicked = False
-                        # Method 1: Coordinate mouse click (penetrates overlay wrappers)
-                        try:
-                            send_clicked = _click_bottom_right_send(wait_seconds=3.0)
-                            self._add_event("info", f"v25: Send retry method 1 (coordinate click) result: {send_clicked}")
-                        except Exception as e:
-                            self._add_event("warning", f"v25: Send retry method 1 failed: {str(e)[:50]}")
-                        # Method 2: Force click if method 1 failed
-                        if not send_clicked:
-                            try:
-                                # Find send buttons and force click the best one
-                                for sel in ['div[role="dialog"] button[aria-label="Send"]', 
-                                           'div[role="dialog"] span[data-icon="wds-ic-send-filled"]',
-                                           'button[aria-label="Send"]',
-                                           'span[data-icon="wds-ic-send-filled"]']:
-                                    loc = page.locator(sel)
-                                    if loc.count() > 0:
-                                        el = loc.last
-                                        if el.is_visible():
-                                            el.click(force=True, timeout=2000)
-                                            send_clicked = True
-                                            self._add_event("info", f"v25: Send retry method 2 (force click) result: True")
-                                            break
-                            except Exception as e:
-                                self._add_event("warning", f"v25: Send retry method 2 failed: {str(e)[:50]}")
-                        # Method 3: Direct DOM click as last resort
-                        if not send_clicked:
-                            try:
-                                el = page.locator('button[aria-label="Send"], span[data-icon="wds-ic-send-filled"]').last
-                                el.evaluate("n => { const target = n.closest('button,[role=\"button\"]') || n; target.click(); }")
-                                send_clicked = True
-                                self._add_event("info", "v25: Send retry method 3 (DOM click) result: True")
-                            except Exception as e:
-                                self._add_event("warning", f"v25: Send retry method 3 failed: {str(e)[:50]}")
-                        
-                        # After clicking Send, press Enter as companion action
-                        if send_clicked:
-                            time.sleep(0.5)
-                            page.keyboard.press("Enter")
-                            time.sleep(0.5)
-                        
-                        # Re-check immediately after Send + Enter retry
-                        if _count_outgoing_messages() > before_out:
-                            confirmed = True
-                            break
-                        if not _has_media_preview(filename):
-                            # Preview closed - document was sent
-                            try:
-                                page.wait_for_timeout(800)
-                            except Exception:
-                                pass
-                            confirmed = True
-                            break
-                        # Continue waiting with shorter intervals after retries
-                        time.sleep(0.3)
-                    else:
-                        # All retries exhausted, but keep waiting for message to appear
-                        time.sleep(1.0)
-
-                if not confirmed:
+                if not send_clicked:
                     shot = _save_diag_screenshot("last_doc_error.png")
                     return {
                         "ok": False,
+                        "status": "failed",
+                        "error_code": "send_button_not_clicked",
+                        "error": f"Could not click the WhatsApp preview Send button for '{filename}'.",
+                        "diagnostic_screenshot": shot,
+                        "states": states,
+                    }
+
+                states["send_attempted"] = True
+
+                # 6. State-aware verification (closing preview alone NEVER means sent!)
+                def _wait_for_outgoing_bubble(wait_sec: float) -> bool:
+                    end = time.monotonic() + wait_sec
+                    while time.monotonic() < end:
+                        if _count_outgoing_messages() > before_out:
+                            return True
+                        if media_kind == "document" and filename:
+                            try:
+                                if page.locator(f'div.message-out:has-text("{filename}")').count() > 0:
+                                    return True
+                            except Exception:
+                                pass
+                        time.sleep(0.35)
+                    return False
+
+                # First wait up to 10s for bubble to appear
+                if _wait_for_outgoing_bubble(10.0):
+                    states["message_in_chat"] = True
+                elif _has_media_preview(filename):
+                    # Preview is STILL open and no bubble appeared: try ONE controlled fallback click
+                    self._add_event("warning", f"Preview still open for '{filename}'. Performing single controlled Send retry...")
+                    _safe_click_send(prefer_last=True, wait_seconds=4.0, min_index=before_send_btns)
+                    if _wait_for_outgoing_bubble(15.0):
+                        states["message_in_chat"] = True
+
+                # If preview closed but bubble not yet counted, give a 6s settle window;
+                # if STILL no outgoing bubble, report truthful sent_unconfirmed (NEVER sent!)
+                if not states["message_in_chat"] and not _has_media_preview(filename):
+                    if _wait_for_outgoing_bubble(6.0):
+                        states["message_in_chat"] = True
+
+                if not states["message_in_chat"]:
+                    shot = _save_diag_screenshot("last_doc_error.png")
+                    if not _has_media_preview(filename):
+                        self._add_event(
+                            "warning",
+                            f"Preview closed for '{filename}' after Send, but outgoing chat bubble was not confirmed.",
+                        )
+                        return {
+                            "ok": False,
+                            "uncertain": True,
+                            "status": "sent_unconfirmed",
+                            "error_code": "sent_unconfirmed",
+                            "error": (
+                                f"Send was attempted for '{filename}' and the preview closed, "
+                                "but WhatsApp Web did not confirm a new outgoing message bubble in chat. "
+                                "Check the chat before retrying to avoid duplicates."
+                            ),
+                            "diagnostic_screenshot": shot,
+                            "states": states,
+                        }
+                    return {
+                        "ok": False,
+                        "status": "failed",
                         "error_code": "document_not_sent",
                         "error": (
                             f"Attachment '{filename}' was NOT confirmed as a new outgoing WhatsApp message. "
                             f"{f'Diagnostic screenshot saved at {shot}' if shot else 'Open Preview Live WhatsApp to inspect.'}"
                         ),
+                        "diagnostic_screenshot": shot,
+                        "states": states,
                     }
 
-                # Brief settle wait (server.py keeps temp file alive for 15s in background)
-                time.sleep(1.5)
+                states["delivery_confirmed"] = _check_last_outgoing_delivery_tick()
+                time.sleep(1.2)
 
-                # If preview had no separate caption box, send the text cleanly right underneath the PDF!
+                # If preview had no caption box, send caption cleanly as a follow-up message
                 if caption and not caption_typed:
                     try:
                         comp = page.locator('footer div[contenteditable="true"]').first
@@ -1350,22 +1438,37 @@ class WhatsAppWebService:
                             time.sleep(0.3)
                             page.keyboard.press("Enter")
                             time.sleep(1.0)
-                            self._add_event("info", f"Sent companion message text after PDF '{filename}'.")
+                            self._add_event("info", f"Sent companion message text after '{filename}'.")
                     except Exception:
                         pass
 
                 sent_at = _utc_now()
-                self._add_event("success", f"Real attachment '{filename}' sent and verified via WhatsApp Web to +{recipient}.")
-                return {"ok": True, "sent_at": sent_at}
+                self._add_event(
+                    "success",
+                    f"Real {media_kind} '{filename}' sent and confirmed in chat to +{recipient}.",
+                )
+                return {
+                    "ok": True,
+                    "status": "sent",
+                    "sent_at": sent_at,
+                    "attach_method": attach_method,
+                    "states": states,
+                }
             except Exception as exc:
-                return {"ok": False, "error_code": "document_send_exception", "error": f"WhatsApp Web document send error: {exc}"}
+                return {
+                    "ok": False,
+                    "status": "failed",
+                    "error_code": "document_send_exception",
+                    "error": f"WhatsApp Web attachment send error: {exc}",
+                    "states": states,
+                }
 
         def do_heal() -> bool:
             """Self-heal: dismiss overlays, reload WhatsApp Web or relaunch browser from persisted session."""
             nonlocal page, context
             try:
                 if context is None or page is None or page.is_closed():
-                    self._add_event("info", "Auto-Solver: browser closed/crashed — relaunching from saved session...")
+                    self._add_event("info", "Auto-Solver: browser closed/crashed â€” relaunching from saved session...")
                     open_browser()
                     time.sleep(3.0)
                     inspect_page()
@@ -1510,6 +1613,7 @@ class WhatsAppWebService:
                             cmd.payload["file_path"],
                             cmd.payload["caption"],
                             cmd.payload["filename"],
+                            cmd.payload.get("media_kind", "document"),
                         )
                         last_poll = time.monotonic()
                         lost_connected_ticks = 0

@@ -1167,13 +1167,17 @@
             caption: $("#doc-caption").value.trim(),
           },
         });
-        if (r.ok) {
+        if (r.ok && r.data.status === "sent") {
           out.className = "alert alert-success";
-          out.textContent = `Attachment '${r.data.filename}' sent & verified!`;
+          out.textContent = `Attachment '${r.data.filename}' sent & verified in WhatsApp chat! (ID: ${r.data.message_id || ""})`;
           toast("Attachment sent & verified!", "ok");
+        } else if (r.data && r.data.status === "sent_unconfirmed") {
+          out.className = "alert alert-warning";
+          out.textContent = `UNCERTAIN (HTTP ${r.status}): ${r.data.message || "Preview closed after Send, but outgoing message bubble was not confirmed. Check WhatsApp chat before retrying."}`;
+          toast("Send unconfirmed — check WhatsApp chat.", "err");
         } else {
           out.className = "alert alert-danger";
-          out.textContent = `HTTP ${r.status} (${r.data.error}): ${r.data.message}`;
+          out.textContent = `HTTP ${r.status} (${r.data.error || r.data.error_code || "failed"}): ${r.data.message}`;
           toast("Attachment NOT sent — see error.", "err");
         }
       } catch (err) {
@@ -1507,13 +1511,17 @@
       const r = await api("/api/admin/invoices/send", { method: "POST", body: payload });
       btn.disabled = false;
       btn.textContent = "Generate & Send PDF on WhatsApp";
-      if (r.ok) {
+      if (r.ok && r.data.status === "sent") {
         out.className = "alert alert-success";
-        out.textContent = `Invoice PDF (${r.data.filename}) sent via WhatsApp!`;
+        out.textContent = `Invoice PDF (${r.data.filename}) sent & verified in WhatsApp chat!`;
         toast("Invoice PDF sent!", "ok");
+      } else if (r.data && r.data.status === "sent_unconfirmed") {
+        out.className = "alert alert-warning";
+        out.textContent = `UNCERTAIN (HTTP ${r.status}): ${r.data.message || "Preview closed, but outgoing bubble was not confirmed. Check chat before retrying."}`;
+        toast("Invoice send unconfirmed — check chat.", "err");
       } else {
         out.className = "alert alert-danger";
-        out.textContent = `HTTP ${r.status} (${r.data.error}): ${r.data.message}`;
+        out.textContent = `HTTP ${r.status} (${r.data.error || r.data.error_code || "failed"}): ${r.data.message}`;
         toast("PDF not sent — see status message.", "err");
       }
     };

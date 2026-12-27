@@ -38,11 +38,14 @@ from config import (
     IS_FROZEN_EXE,
     MAX_BODY_BYTES,
     PUBLIC_BASE_URL,
+    RUNTIME_DIR,
     STATIC_DIR,
     UNLOCK_CODE_HASH,
 )
 from database import Database, utc_now_iso
+from device_auth import clear_local_device_token, load_local_device_token, save_local_device_token
 from doc_utils import generate_bulk_template_xlsx, generate_invoice_pdf, parse_bulk_file
+from file_validation import decode_base64_payload, validate_attachment
 from security import (
     SlidingWindowRateLimiter,
     generate_api_key,
@@ -59,6 +62,7 @@ from whatsapp_service import WhatsAppWebService
 
 SESSION_COOKIE_NAME = "nd_wa_session"
 DEVICE_UNLOCK_COOKIE = "nd_device_unlocked"
+DEVICE_TOKEN_COOKIE = "nd_device_token"
 OAUTH_STATE_COOKIE = "nd_oauth_state"
 
 mimetypes.add_type("text/javascript", ".js")
@@ -133,7 +137,7 @@ def make_handler(ctx: GatewayContext):
                     self.send_header("Access-Control-Allow-Origin", "*")
                 self.send_header(
                     "Access-Control-Allow-Headers",
-                    "Content-Type, Authorization, X-API-Key",
+                    "Content-Type, Authorization, X-API-Key, Idempotency-Key",
                 )
                 self.send_header(
                     "Access-Control-Allow-Methods",
@@ -235,11 +239,198 @@ def make_handler(ctx: GatewayContext):
         def _is_device_unlocked(self) -> bool:
             if not DEVICE_UNLOCK_ENABLED:
                 return True
+            dev_cookie = (self._cookie_value(DEVICE_TOKEN_COOKIE) or "").strip()
+            if dev_cookie and ctx.db.get_trusted_device(hash_token(dev_cookie)):
+                return True
             cookie_val = (self._cookie_value(DEVICE_UNLOCK_COOKIE) or "").strip()
-            if not cookie_val:
-                return False
-            expected = hmac.new(UNLOCK_CODE_HASH.encode("utf-8"), b"nd-device-unlock-v1", "sha256").hexdigest()
-            return hmac.compare_digest(cookie_val, expected)
+            if cookie_val:
+                expected = hmac.new(UNLOCK_CODE_HASH.encode("utf-8"), b"nd-device-unlock-v1", "sha256").hexdigest()
+                if hmac.compare_digest(cookie_val, expected):
+                    return True
+            local_dev = load_local_device_token(RUNTIME_DIR)
+            if local_dev and local_dev.get("device_token"):
+                rec = ctx.db.get_trusted_device(hash_token(str(local_dev["device_token"])))
+                if rec:
+                    ctx.db.touch_trusted_device(rec["id"])
+                    return True
+            return False
+
+        def _extract_idempotency_key(self, data: dict[str, Any] | None = None) -> str | None:
+            hdr = (self.headers.get("Idempotency-Key") or "").strip()
+            if hdr:
+                return hdr[:128]
+            if isinstance(data, dict) and data.get("idempotency_key"):
+                return str(data["idempotency_key"]).strip()[:128] or None
+            return None
+
+        def _execute_attachment_send(
+            self,
+            *,
+            to_digits: str,
+            filename: str,
+            file_bytes: bytes,
+            declared_mime: str | None,
+            caption: str,
+            app_id: str | None,
+            api_key_id: str | None,
+            reference_id: str | None,
+            idempotency_key: str | None,
+            body_prefix: str,
+        ) -> tuple[int, dict[str, Any], str | None]:
+            """Shared validated attachment engine for both Dashboard and API v1."""
+            if idempotency_key:
+                existing = ctx.db.get_message_by_idempotency(idempotency_key, app_id=app_id)
+                if existing and existing.get("status") in ("sent", "sent_unconfirmed", "processing", "queued"):
+                    st = existing["status"]
+                    http_code = 200 if st == "sent" else 202
+                    return (
+                        http_code,
+                        {
+                            "ok": st == "sent",
+                            "duplicate_prevented": True,
+                            "message_id": existing["id"],
+                            "to": existing["recipient"],
+                            "filename": existing.get("reference_id") or filename,
+                            "status": st,
+                            "sent_at": existing.get("sent_at"),
+                            "message": (
+                                "Duplicate request prevented: returning existing message state."
+                                if st != "sent_unconfirmed"
+                                else "Previous send is unconfirmed in WhatsApp Web; check chat before retrying."
+                            ),
+                        },
+                        None if st == "sent" else st,
+                    )
+
+            validated, val_err_code, val_err_msg = validate_attachment(
+                filename=filename,
+                data=file_bytes,
+                declared_mime=declared_mime,
+            )
+            if val_err_code or validated is None:
+                return (
+                    400,
+                    {
+                        "ok": False,
+                        "error": val_err_code or "invalid_attachment",
+                        "error_code": val_err_code or "invalid_attachment",
+                        "message": val_err_msg or "Attachment validation failed.",
+                        "filename": filename,
+                        "status": "failed",
+                    },
+                    val_err_code or "invalid_attachment",
+                )
+
+            ref = reference_id or validated.filename
+            msg_rec = ctx.db.record_message(
+                recipient=f"+{to_digits}",
+                body=f"[{body_prefix}: {validated.filename}] {caption}".strip(),
+                status="processing",
+                kind="image" if validated.media_kind == "image" else "document",
+                app_id=app_id,
+                api_key_id=api_key_id,
+                reference_id=ref,
+                idempotency_key=idempotency_key,
+                media_type=validated.media_kind,
+                state_details=json.dumps({"file_selected": True, "uploaded": True}),
+            )
+
+            tmp_dir, tmp_path = _stage_clean_temp_file(validated.filename, validated.data)
+            send_res: dict[str, Any] = {}
+            try:
+                send_res = ctx.wa.send_document(
+                    to_digits,
+                    tmp_path,
+                    caption=caption,
+                    filename=validated.filename,
+                    media_kind=validated.media_kind,
+                )
+            finally:
+                # Keep temp file alive long enough for Chromium to finish reading on success
+                delay = 15.0 if (send_res.get("ok") or send_res.get("status") == "sent_unconfirmed") else 3.0
+                _cleanup_temp_dir_later(tmp_dir, delay_seconds=delay)
+
+            states = send_res.get("states") or {}
+            if send_res.get("ok") and send_res.get("status") == "sent":
+                updated = ctx.db.update_message_status(
+                    msg_rec["id"],
+                    status="sent",
+                    sent_at=send_res.get("sent_at"),
+                    state_details=json.dumps(states),
+                ) or msg_rec
+                return (
+                    200,
+                    {
+                        "ok": True,
+                        "message_id": updated["id"],
+                        "to": updated["recipient"],
+                        "filename": validated.filename,
+                        "media_type": validated.media_kind,
+                        "mime_type": validated.mime_type,
+                        "size_bytes": validated.size_bytes,
+                        "status": "sent",
+                        "sent_at": updated.get("sent_at"),
+                        "states": states,
+                        "message": updated,
+                    },
+                    None,
+                )
+
+            if send_res.get("status") == "sent_unconfirmed":
+                err_msg = send_res.get("error", "Send attempted but outgoing chat bubble not confirmed.")
+                updated = ctx.db.update_message_status(
+                    msg_rec["id"],
+                    status="sent_unconfirmed",
+                    error_message=err_msg,
+                    state_details=json.dumps(states),
+                ) or msg_rec
+                return (
+                    202,
+                    {
+                        "ok": False,
+                        "uncertain": True,
+                        "error": "sent_unconfirmed",
+                        "error_code": "sent_unconfirmed",
+                        "message": err_msg,
+                        "message_id": updated["id"],
+                        "to": updated["recipient"],
+                        "filename": validated.filename,
+                        "media_type": validated.media_kind,
+                        "status": "sent_unconfirmed",
+                        "states": states,
+                        "diagnostic_screenshot": send_res.get("diagnostic_screenshot"),
+                        "record": updated,
+                    },
+                    "sent_unconfirmed",
+                )
+
+            err_code = send_res.get("error_code", "document_send_failed")
+            err_msg = send_res.get("error", "Attachment delivery failed.")
+            updated = ctx.db.update_message_status(
+                msg_rec["id"],
+                status="failed",
+                error_message=err_msg,
+                state_details=json.dumps(states),
+            ) or msg_rec
+            http_status = 503 if err_code in ("whatsapp_not_connected", "browser_closed") else 502
+            return (
+                http_status,
+                {
+                    "ok": False,
+                    "error": err_code,
+                    "error_code": err_code,
+                    "message": err_msg,
+                    "message_id": updated["id"],
+                    "to": updated["recipient"],
+                    "filename": validated.filename,
+                    "media_type": validated.media_kind,
+                    "status": "failed",
+                    "states": states,
+                    "diagnostic_screenshot": send_res.get("diagnostic_screenshot"),
+                    "record": updated,
+                },
+                err_code,
+            )
 
         def _extract_session_token(self) -> str | None:
             auth = self.headers.get("Authorization", "")
@@ -479,6 +670,24 @@ def make_handler(ctx: GatewayContext):
                     reply(400, {"ok": False, "error": "message_too_long", "message": "Message exceeds 4096 characters."}, error_code="message_too_long")
                     return
                 ref_id = str(data.get("reference_id", "")).strip() or None
+                idem_key = self._extract_idempotency_key(data)
+                if idem_key:
+                    existing = ctx.db.get_message_by_idempotency(idem_key, app_id=app_id)
+                    if existing and existing.get("status") in ("sent", "sent_unconfirmed", "processing"):
+                        reply(
+                            200 if existing["status"] == "sent" else 202,
+                            {
+                                "ok": existing["status"] == "sent",
+                                "duplicate_prevented": True,
+                                "message_id": existing["id"],
+                                "to": existing["recipient"],
+                                "status": existing["status"],
+                                "sent_at": existing.get("sent_at"),
+                                "reference_id": existing.get("reference_id"),
+                                "provider": "whatsapp_web_qr",
+                            },
+                        )
+                        return
 
                 # Check daily limit
                 daily_limit = int(key_rec["daily_limit"] or 1000)
@@ -491,6 +700,7 @@ def make_handler(ctx: GatewayContext):
                         app_id=app_id,
                         api_key_id=key_id,
                         reference_id=ref_id,
+                        idempotency_key=idem_key,
                         error_message="Daily application message limit exceeded.",
                     )
                     reply(429, {"ok": False, "error": "daily_limit_exceeded", "message": "Daily message quota reached for this application."}, error_code="daily_limit_exceeded")
@@ -506,6 +716,7 @@ def make_handler(ctx: GatewayContext):
                         app_id=app_id,
                         api_key_id=key_id,
                         reference_id=ref_id,
+                        idempotency_key=idem_key,
                         sent_at=send_res.get("sent_at"),
                     )
                     reply(
@@ -577,8 +788,9 @@ def make_handler(ctx: GatewayContext):
                     reply(400, {"ok": False, "error": "invalid_phone", "message": phone_err}, error_code="invalid_phone")
                     return
                 caption = str(data.get("caption") or data.get("message") or "").strip()
-                filename = str(data.get("filename", "document.pdf")).strip() or "document.pdf"
-                pdf_bytes: bytes | None = None
+                filename = str(data.get("filename", "")).strip()
+                file_bytes: bytes | None = None
+                declared_mime: str | None = str(data.get("mime_type", "")).strip() or None
                 if data.get("invoice") and isinstance(data["invoice"], dict):
                     profile_id = str(data.get("profile_id", "")).strip()
                     saved_profile = ctx.db.get_business_profile(profile_id) if profile_id else {}
@@ -588,67 +800,58 @@ def make_handler(ctx: GatewayContext):
                         profile["business_name"] = data["invoice"]["business_name"]
                     if not profile.get("category") and data["invoice"].get("category"):
                         profile["category"] = data["invoice"]["category"]
-                    pdf_bytes, gen_name = generate_invoice_pdf(profile, data["invoice"])
-                    if not data.get("filename"):
+                    file_bytes, gen_name = generate_invoice_pdf(profile, data["invoice"])
+                    if not filename:
                         filename = gen_name
+                    declared_mime = "application/pdf"
                     if not caption:
                         bname = profile.get("business_name") or BRAND_NAME
                         ty = data["invoice"].get("thank_you_message") or profile.get("thank_you_note") or ""
                         default_msg = profile.get("default_template") or ""
                         caption = default_msg or (f"Invoice {filename} from {bname}" + (f" - {ty}" if ty else ""))
                 elif data.get("file_base64"):
-                    try:
-                        b64_str = str(data["file_base64"]).split(",")[-1]
-                        pdf_bytes = base64.b64decode(b64_str)
-                    except Exception:
-                        reply(400, {"ok": False, "error": "invalid_base64", "message": "Invalid base64 document payload."}, error_code="invalid_base64")
+                    if not filename:
+                        filename = "document.pdf"
+                    decoded, b64_mime, b64_err = decode_base64_payload(str(data["file_base64"]))
+                    if b64_err or decoded is None:
+                        reply(
+                            400,
+                            {
+                                "ok": False,
+                                "error": "invalid_base64",
+                                "error_code": "invalid_base64",
+                                "message": b64_err or "Invalid base64 document payload.",
+                                "filename": filename,
+                                "status": "failed",
+                            },
+                            error_code="invalid_base64",
+                        )
                         return
+                    file_bytes = decoded
+                    declared_mime = declared_mime or b64_mime
                 else:
-                    reply(400, {"ok": False, "error": "missing_document", "message": "Provide 'file_base64' or 'invoice' object."}, error_code="missing_document")
+                    reply(400, {"ok": False, "error": "missing_document", "message": "Provide 'file_base64' or 'invoice' object.", "status": "failed"}, error_code="missing_document")
                     return
-
-                safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", filename)
-                if not safe_name.lower().endswith((".pdf", ".png", ".jpg", ".jpeg", ".xlsx", ".csv", ".txt", ".docx")):
-                    safe_name += ".pdf"
 
                 daily_limit = int(key_rec["daily_limit"] or 1000)
                 if ctx.db.count_messages_today(app_id) >= daily_limit:
                     reply(429, {"ok": False, "error": "daily_limit_exceeded", "message": "Daily quota reached for this application."}, error_code="daily_limit_exceeded")
                     return
 
-                tmp_dir, tmp_path = _stage_clean_temp_file(safe_name, pdf_bytes)
-                try:
-                    send_res = ctx.wa.send_document(to_digits, tmp_path, caption=caption, filename=safe_name)
-                finally:
-                    _cleanup_temp_dir_later(tmp_dir, delay_seconds=15.0 if send_res.get("ok") else 3.0) if "send_res" in locals() else _cleanup_temp_dir_later(tmp_dir, delay_seconds=3.0)
-
-                if send_res.get("ok"):
-                    msg_rec = ctx.db.record_message(
-                        recipient=f"+{to_digits}",
-                        body=f"[Document: {safe_name}] {caption}".strip(),
-                        status="sent",
-                        kind="document",
-                        app_id=app_id,
-                        api_key_id=key_id,
-                        reference_id=str(data.get("reference_id", "")).strip() or safe_name,
-                        sent_at=send_res.get("sent_at"),
-                    )
-                    reply(200, {"ok": True, "message_id": msg_rec["id"], "to": msg_rec["recipient"], "filename": safe_name, "status": "sent", "sent_at": msg_rec["sent_at"]})
-                else:
-                    err_code = send_res.get("error_code", "document_send_failed")
-                    err_msg = send_res.get("error", "Document delivery failed.")
-                    msg_rec = ctx.db.record_message(
-                        recipient=f"+{to_digits}",
-                        body=f"[Document: {safe_name}] {caption}".strip(),
-                        status="failed",
-                        kind="document",
-                        app_id=app_id,
-                        api_key_id=key_id,
-                        reference_id=str(data.get("reference_id", "")).strip() or safe_name,
-                        error_message=err_msg,
-                    )
-                    http_status = 503 if err_code in ("whatsapp_not_connected", "browser_closed") else 502
-                    reply(http_status, {"ok": False, "error": err_code, "message": err_msg, "message_id": msg_rec["id"], "status": "failed"}, error_code=err_code)
+                http_status, payload, err_code = self._execute_attachment_send(
+                    to_digits=to_digits,
+                    filename=filename,
+                    file_bytes=file_bytes,
+                    declared_mime=declared_mime,
+                    caption=caption,
+                    app_id=app_id,
+                    api_key_id=key_id,
+                    reference_id=str(data.get("reference_id", "")).strip() or None,
+                    idempotency_key=self._extract_idempotency_key(data),
+                    body_prefix="Document",
+                )
+                payload.pop("message", None) if http_status == 200 and isinstance(payload.get("message"), dict) else None
+                reply(http_status, payload, error_code=err_code)
                 return
 
             reply(404, {"ok": False, "error": "not_found", "message": "API v1 endpoint not found."}, error_code="not_found")
@@ -867,6 +1070,47 @@ def make_handler(ctx: GatewayContext):
                         },
                     )
                     return
+                # Auto-restore session from valid local trusted device credential (avoids repeated GitHub/unlock prompts)
+                if admin is None and device_unlocked:
+                    local_dev = load_local_device_token(RUNTIME_DIR)
+                    dev_rec = (
+                        ctx.db.get_trusted_device(hash_token(str(local_dev["device_token"])))
+                        if local_dev and local_dev.get("device_token")
+                        else None
+                    )
+                    if dev_rec:
+                        target_user = dev_rec.get("github_login") or ("local_owner" if IS_FROZEN_EXE else "")
+                        if target_user:
+                            restored = ctx.db.get_admin_by_username(target_user)
+                            if restored:
+                                raw_tok, tok_hash = generate_session_token()
+                                ctx.db.create_session(restored["id"], tok_hash, ADMIN_SESSION_TTL_HOURS, self._client_ip(), self.headers.get("User-Agent", ""))
+                                secure_flag = "; Secure" if self._is_https() else ""
+                                sess_cookie = f"{SESSION_COOKIE_NAME}={raw_tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age={ADMIN_SESSION_TTL_HOURS * 3600}{secure_flag}"
+                                self._send_json(
+                                    200,
+                                    {
+                                        "ok": True,
+                                        "needs_device_unlock": False,
+                                        "device_unlocked": True,
+                                        "github_oauth_enabled": GITHUB_OAUTH_ENABLED,
+                                        "github_only": not IS_FROZEN_EXE,
+                                        "needs_setup": False,
+                                        "authenticated": True,
+                                        "device_restored": True,
+                                        "admin": {
+                                            "id": restored["id"],
+                                            "username": restored["username"],
+                                            "full_name": restored["full_name"],
+                                        },
+                                        "brand": BRAND_NAME,
+                                        "app_name": APP_NAME,
+                                        "version": APP_VERSION,
+                                        "meta_cloud_required": False,
+                                    },
+                                    extra_headers={"Set-Cookie": sess_cookie},
+                                )
+                                return
                 # Local Windows EXE bypasses GitHub Sign-In after unlock code
                 if IS_FROZEN_EXE and admin is None:
                     local_admin = ctx.db.get_admin_by_username("local_owner")
@@ -934,11 +1178,19 @@ def make_handler(ctx: GatewayContext):
                 device_sig = hmac.new(UNLOCK_CODE_HASH.encode("utf-8"), b"nd-device-unlock-v1", "sha256").hexdigest()
                 secure_flag = "; Secure" if self._is_https() else ""
                 cookie = f"{DEVICE_UNLOCK_COOKIE}={device_sig}; Path=/; HttpOnly; SameSite=Lax; Max-Age=315360000{secure_flag}"
+                import secrets as _secrets
+                raw_dev_tok = _secrets.token_urlsafe(32)
+                ctx.db.create_trusted_device(
+                    hash_token(raw_dev_tok),
+                    device_name=self.headers.get("User-Agent", "Desktop")[:80],
+                    github_login="local_owner" if IS_FROZEN_EXE else "",
+                )
+                save_local_device_token(raw_dev_tok, github_login="local_owner" if IS_FROZEN_EXE else "", runtime_dir=RUNTIME_DIR)
+                dev_cookie = f"{DEVICE_TOKEN_COOKIE}={raw_dev_tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age=315360000{secure_flag}"
                 if IS_FROZEN_EXE:
                     # Local Windows EXE: unlock code logs directly into dashboard (no GitHub Sign-In required)
                     local_admin = ctx.db.get_admin_by_username("local_owner")
                     if not local_admin:
-                        import secrets as _secrets
                         local_admin = ctx.db.create_admin("local_owner", "Owner", hash_password(_secrets.token_urlsafe(32)))
                     else:
                         ctx.db.update_admin_login(local_admin["id"])
@@ -951,15 +1203,20 @@ def make_handler(ctx: GatewayContext):
                     self.send_header("Content-Length", str(len(raw)))
                     self._set_common_headers(is_api=True)
                     self.send_header("Set-Cookie", cookie)
+                    self.send_header("Set-Cookie", dev_cookie)
                     self.send_header("Set-Cookie", sess_cookie)
                     self.end_headers()
                     self.wfile.write(raw)
                     return
-                self._send_json(
-                    200,
-                    {"ok": True, "unlocked": True},
-                    extra_headers={"Set-Cookie": cookie},
-                )
+                raw = json.dumps({"ok": True, "unlocked": True}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self._set_common_headers(is_api=True)
+                self.send_header("Set-Cookie", cookie)
+                self.send_header("Set-Cookie", dev_cookie)
+                self.end_headers()
+                self.wfile.write(raw)
                 return
 
             if path == "/api/admin/auth/github/start" and method == "GET":
@@ -1071,13 +1328,25 @@ def make_handler(ctx: GatewayContext):
                         self._client_ip(),
                         self.headers.get("User-Agent", ""),
                     )
+                    import secrets as _secrets
+                    raw_dev_tok = _secrets.token_urlsafe(32)
+                    ctx.db.create_trusted_device(
+                        hash_token(raw_dev_tok),
+                        device_name=self.headers.get("User-Agent", "Browser")[:80],
+                        github_login=gh_login,
+                    )
+                    save_local_device_token(raw_dev_tok, github_login=gh_login, runtime_dir=RUNTIME_DIR)
                     secure_flag = "; Secure" if self._is_https() else ""
                     sess_cookie = (
                         f"{SESSION_COOKIE_NAME}={raw_tok}; Path=/; HttpOnly; SameSite=Lax; "
                         f"Max-Age={ADMIN_SESSION_TTL_HOURS * 3600}{secure_flag}"
                     )
+                    dev_cookie = (
+                        f"{DEVICE_TOKEN_COOKIE}={raw_dev_tok}; Path=/; HttpOnly; SameSite=Lax; "
+                        f"Max-Age=315360000{secure_flag}"
+                    )
                     clear_state = f"{OAUTH_STATE_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{secure_flag}"
-                    self._redirect("/", extra_headers=[("Set-Cookie", sess_cookie), ("Set-Cookie", clear_state)])
+                    self._redirect("/", extra_headers=[("Set-Cookie", sess_cookie), ("Set-Cookie", dev_cookie), ("Set-Cookie", clear_state)])
                 except Exception:
                     self._redirect("/?auth_error=github_auth_failed")
                 return
@@ -1142,11 +1411,59 @@ def make_handler(ctx: GatewayContext):
                 return
 
             if path == "/api/admin/auth/logout" and method == "POST":
+                data, _ = self._read_json()
+                revoke_dev = bool(isinstance(data, dict) and data.get("revoke_device"))
                 tok = self._extract_session_token()
                 if tok:
                     ctx.db.delete_session(hash_token(tok))
-                cookie = f"{SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
-                self._send_json(200, {"ok": True}, extra_headers={"Set-Cookie": cookie})
+                secure_flag = "; Secure" if self._is_https() else ""
+                cookie = f"{SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{secure_flag}"
+                extra = [("Set-Cookie", cookie)]
+                if revoke_dev:
+                    dev_cookie = (self._cookie_value(DEVICE_TOKEN_COOKIE) or "").strip()
+                    if dev_cookie:
+                        ctx.db.revoke_trusted_device(hash_token(dev_cookie))
+                    local_dev = load_local_device_token(RUNTIME_DIR)
+                    if local_dev and local_dev.get("device_token"):
+                        ctx.db.revoke_trusted_device(hash_token(str(local_dev["device_token"])))
+                    clear_local_device_token(RUNTIME_DIR)
+                    extra.append(("Set-Cookie", f"{DEVICE_TOKEN_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{secure_flag}"))
+                    extra.append(("Set-Cookie", f"{DEVICE_UNLOCK_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{secure_flag}"))
+                raw = json.dumps({"ok": True, "device_revoked": revoke_dev}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self._set_common_headers(is_api=True)
+                for k, v in extra:
+                    self.send_header(k, v)
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+
+            if path == "/api/admin/auth/revoke-device" and method == "POST":
+                tok = self._extract_session_token()
+                if tok:
+                    ctx.db.delete_session(hash_token(tok))
+                dev_cookie = (self._cookie_value(DEVICE_TOKEN_COOKIE) or "").strip()
+                if dev_cookie:
+                    ctx.db.revoke_trusted_device(hash_token(dev_cookie))
+                local_dev = load_local_device_token(RUNTIME_DIR)
+                if local_dev and local_dev.get("device_token"):
+                    ctx.db.revoke_trusted_device(hash_token(str(local_dev["device_token"])))
+                ctx.db.revoke_all_trusted_devices()
+                ctx.db.delete_all_sessions()
+                clear_local_device_token(RUNTIME_DIR)
+                secure_flag = "; Secure" if self._is_https() else ""
+                raw = json.dumps({"ok": True, "device_revoked": True}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self._set_common_headers(is_api=True)
+                self.send_header("Set-Cookie", f"{SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{secure_flag}")
+                self.send_header("Set-Cookie", f"{DEVICE_TOKEN_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{secure_flag}")
+                self.send_header("Set-Cookie", f"{DEVICE_UNLOCK_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{secure_flag}")
+                self.end_headers()
+                self.wfile.write(raw)
                 return
 
             # All routes below require admin session
@@ -1490,7 +1807,7 @@ def make_handler(ctx: GatewayContext):
                     self._send_json(200 if ok else 404, {"ok": ok})
                     return
 
-            # Direct File / PDF Attachment Send from Admin Console
+            # Direct File / PDF / Image Attachment Send from Admin Console
             if path == "/api/admin/documents/send" and method == "POST":
                 data, err = self._read_json()
                 if err or data is None:
@@ -1501,50 +1818,30 @@ def make_handler(ctx: GatewayContext):
                     self._send_json(400, {"ok": False, "error": "invalid_phone", "message": phone_err})
                     return
                 caption = str(data.get("caption") or data.get("message") or "").strip()
-                filename = str(data.get("filename", "attachment.pdf")).strip() or "attachment.pdf"
-                b64_raw = str(data.get("file_base64", "")).split(",")[-1]
-                if not b64_raw:
-                    self._send_json(400, {"ok": False, "error": "missing_file", "message": "Select a file to attach."})
+                filename = str(data.get("filename", "")).strip() or "attachment.pdf"
+                raw_b64 = str(data.get("file_base64", ""))
+                if not raw_b64.strip():
+                    self._send_json(400, {"ok": False, "error": "missing_file", "message": "Select a file to attach.", "status": "failed"})
                     return
-                try:
-                    file_bytes = base64.b64decode(b64_raw)
-                except Exception:
-                    self._send_json(400, {"ok": False, "error": "invalid_base64", "message": "Invalid file payload."})
+                file_bytes, b64_mime, b64_err = decode_base64_payload(raw_b64)
+                if b64_err or file_bytes is None:
+                    self._send_json(400, {"ok": False, "error": "invalid_base64", "message": b64_err or "Invalid file payload.", "status": "failed"})
                     return
-                safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", filename)
-                if not safe_name.lower().endswith((".pdf", ".png", ".jpg", ".jpeg", ".xlsx", ".csv", ".txt", ".docx")):
-                    safe_name += ".pdf"
+                declared_mime = str(data.get("mime_type", "")).strip() or b64_mime
                 app_id = str(data.get("app_id", "")).strip() or None
-                tmp_dir, tmp_path = _stage_clean_temp_file(safe_name, file_bytes)
-                try:
-                    send_res = ctx.wa.send_document(to_digits, tmp_path, caption=caption, filename=safe_name)
-                finally:
-                    _cleanup_temp_dir_later(tmp_dir, delay_seconds=15.0 if ("send_res" in locals() and send_res.get("ok")) else 3.0)
-                if send_res.get("ok"):
-                    rec = ctx.db.record_message(
-                        recipient=f"+{to_digits}",
-                        body=f"[Attachment: {safe_name}] {caption}".strip(),
-                        status="sent",
-                        kind="document",
-                        app_id=app_id,
-                        reference_id=safe_name,
-                        sent_at=send_res.get("sent_at"),
-                    )
-                    self._send_json(200, {"ok": True, "filename": safe_name, "message": rec})
-                else:
-                    err_code = send_res.get("error_code", "document_send_failed")
-                    err_msg = send_res.get("error", "Attachment delivery failed.")
-                    rec = ctx.db.record_message(
-                        recipient=f"+{to_digits}",
-                        body=f"[Attachment: {safe_name}] {caption}".strip(),
-                        status="failed",
-                        kind="document",
-                        app_id=app_id,
-                        reference_id=safe_name,
-                        error_message=err_msg,
-                    )
-                    http_status = 503 if err_code in ("whatsapp_not_connected", "browser_closed") else 502
-                    self._send_json(http_status, {"ok": False, "error": err_code, "message": err_msg, "record": rec})
+                http_status, payload, _ = self._execute_attachment_send(
+                    to_digits=to_digits,
+                    filename=filename,
+                    file_bytes=file_bytes,
+                    declared_mime=declared_mime,
+                    caption=caption,
+                    app_id=app_id,
+                    api_key_id=None,
+                    reference_id=str(data.get("reference_id", "")).strip() or None,
+                    idempotency_key=self._extract_idempotency_key(data),
+                    body_prefix="Attachment",
+                )
+                self._send_json(http_status, payload)
                 return
 
             # Invoice / Receipt PDF Preview & Send
@@ -1576,36 +1873,19 @@ def make_handler(ctx: GatewayContext):
                 ty_note = str(inv.get("thank_you_message") or (profile or {}).get("thank_you_note") or "").strip()
                 default_cap = f"Invoice {filename} from {(profile or {}).get('business_name') or inv.get('business_name') or BRAND_NAME}" + (f" - {ty_note}" if ty_note else "")
                 caption = str(data.get("caption") or data.get("message") or default_cap).strip()
-                tmp_dir, tmp_path = _stage_clean_temp_file(filename, pdf_bytes)
-                try:
-                    send_res = ctx.wa.send_document(to_digits, tmp_path, caption=caption, filename=filename)
-                finally:
-                    _cleanup_temp_dir_later(tmp_dir, delay_seconds=15.0 if ("send_res" in locals() and send_res.get("ok")) else 3.0)
-                if send_res.get("ok"):
-                    rec = ctx.db.record_message(
-                        recipient=f"+{to_digits}",
-                        body=f"[Invoice PDF: {filename}] {caption}",
-                        status="sent",
-                        kind="document",
-                        app_id=app_id,
-                        reference_id=filename,
-                        sent_at=send_res.get("sent_at"),
-                    )
-                    self._send_json(200, {"ok": True, "filename": filename, "message": rec})
-                else:
-                    err_code = send_res.get("error_code", "document_send_failed")
-                    err_msg = send_res.get("error", "PDF delivery failed.")
-                    rec = ctx.db.record_message(
-                        recipient=f"+{to_digits}",
-                        body=f"[Invoice PDF: {filename}] {caption}",
-                        status="failed",
-                        kind="document",
-                        app_id=app_id,
-                        reference_id=filename,
-                        error_message=err_msg,
-                    )
-                    http_status = 503 if err_code in ("whatsapp_not_connected", "browser_closed") else 502
-                    self._send_json(http_status, {"ok": False, "error": err_code, "message": err_msg, "record": rec})
+                http_status, payload, _ = self._execute_attachment_send(
+                    to_digits=to_digits,
+                    filename=filename,
+                    file_bytes=pdf_bytes,
+                    declared_mime="application/pdf",
+                    caption=caption,
+                    app_id=app_id,
+                    api_key_id=None,
+                    reference_id=filename,
+                    idempotency_key=self._extract_idempotency_key(data),
+                    body_prefix="Invoice PDF",
+                )
+                self._send_json(http_status, payload)
                 return
 
             # Messages

@@ -8,7 +8,7 @@ from pathlib import Path
 
 APP_NAME = "ND WhatsApp Gateway"
 BRAND_NAME = "NAIDU DIGITAL"
-APP_VERSION = "2.0.5"
+APP_VERSION = "2.0.6"
 
 
 def get_bundle_dir() -> Path:
@@ -74,7 +74,7 @@ ALLOW_CORS_ORIGINS = os.environ.get("ND_CORS_ORIGINS", "*")
 AUTO_OPEN_BROWSER = os.environ.get("ND_OPEN_BROWSER", "true").lower() in ("1", "true", "yes")
 ADMIN_SESSION_TTL_HOURS = int(os.environ.get("ND_SESSION_TTL_HOURS", "87600"))
 API_KEY_PREFIX = "ndwhatsapp_"
-MAX_BODY_BYTES = int(os.environ.get("ND_MAX_BODY_BYTES", str(12 * 1024 * 1024)))
+MAX_BODY_BYTES = int(os.environ.get("ND_MAX_BODY_BYTES", str(24 * 1024 * 1024)))
 
 # Owner-only GitHub OAuth 2.0 + Device Unlock Gate (override via environment variables anytime).
 # Default stores ONLY a one-way SHA-256 digest (never plaintext).
