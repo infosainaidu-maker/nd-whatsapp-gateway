@@ -99,6 +99,11 @@ GITHUB_CLIENT_SECRET = os.environ.get("ND_GITHUB_CLIENT_SECRET", "").strip()
 GITHUB_REDIRECT_URI = os.environ.get("ND_GITHUB_REDIRECT_URI", "").strip().rstrip("/")
 ALLOWED_GITHUB_LOGIN = os.environ.get("ND_ALLOWED_GITHUB_LOGIN", "").strip().lower()
 GITHUB_OAUTH_ENABLED = bool(GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET)
+# GitHub login is strictly opt-in so source & Render behave like the Windows EXE by default.
+GITHUB_LOGIN_REQUIRED = (
+    os.environ.get("ND_FORCE_GITHUB_OAUTH", "false").strip().lower() in ("1", "true", "yes")
+    and GITHUB_OAUTH_ENABLED
+)
 DEVICE_UNLOCK_ENABLED = bool(UNLOCK_CODE_HASH)
 IS_FROZEN_EXE = bool(getattr(sys, "frozen", False))
 

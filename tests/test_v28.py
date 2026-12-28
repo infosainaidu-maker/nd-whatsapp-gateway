@@ -172,7 +172,7 @@ class TestWhatsAppServiceSafety(unittest.TestCase):
 
     def test_async_connect_http_202(self) -> None:
         import time as _time
-        tmp = tempfile.TemporaryDirectory()
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         wa = WhatsAppWebService(session_dir=tmp.name)
         try:
             t0 = _time.monotonic()
@@ -318,16 +318,20 @@ class TestGatewayAPIAndSecurity(unittest.TestCase):
 
     def test_source_without_github_credentials_logs_in_locally(self) -> None:
         orig_gh = self.srv_mod.GITHUB_OAUTH_ENABLED
+        orig_gh_req = self.srv_mod.GITHUB_LOGIN_REQUIRED
         orig_unlock = self.srv_mod.DEVICE_UNLOCK_ENABLED
         try:
-            self.srv_mod.GITHUB_OAUTH_ENABLED = False
+            self.srv_mod.GITHUB_OAUTH_ENABLED = True
+            self.srv_mod.GITHUB_LOGIN_REQUIRED = False
             self.srv_mod.DEVICE_UNLOCK_ENABLED = False
             code, state, _ = self._req("GET", "/api/admin/auth/state")
             self.assertEqual(code, 200)
             self.assertTrue(state["authenticated"])
             self.assertFalse(state["github_only"])
+            self.assertFalse(state["github_required"])
         finally:
             self.srv_mod.GITHUB_OAUTH_ENABLED = orig_gh
+            self.srv_mod.GITHUB_LOGIN_REQUIRED = orig_gh_req
             self.srv_mod.DEVICE_UNLOCK_ENABLED = orig_unlock
 
     def test_static_frontend_served(self) -> None:

@@ -33,6 +33,7 @@ from config import (
     DEVICE_UNLOCK_ENABLED,
     GITHUB_CLIENT_ID,
     GITHUB_CLIENT_SECRET,
+    GITHUB_LOGIN_REQUIRED,
     GITHUB_OAUTH_ENABLED,
     GITHUB_REDIRECT_URI,
     IS_FROZEN_EXE,
@@ -1090,7 +1091,7 @@ def make_handler(ctx: GatewayContext):
                         else None
                     )
                     if dev_rec:
-                        bypass_gh = IS_FROZEN_EXE or not GITHUB_OAUTH_ENABLED
+                        bypass_gh = IS_FROZEN_EXE or not GITHUB_LOGIN_REQUIRED
                         target_user = dev_rec.get("github_login") or ("local_owner" if bypass_gh else "")
                         if target_user:
                             restored = ctx.db.get_admin_by_username(target_user)
@@ -1106,7 +1107,7 @@ def make_handler(ctx: GatewayContext):
                                         "needs_device_unlock": False,
                                         "device_unlocked": True,
                                         "github_oauth_enabled": GITHUB_OAUTH_ENABLED,
-                                        "github_only": bool(GITHUB_OAUTH_ENABLED and not IS_FROZEN_EXE),
+                                        "github_only": bool(GITHUB_LOGIN_REQUIRED and not IS_FROZEN_EXE),
                                         "needs_setup": False,
                                         "authenticated": True,
                                         "device_restored": True,
@@ -1118,14 +1119,16 @@ def make_handler(ctx: GatewayContext):
                                         "brand": BRAND_NAME,
                                         "app_name": APP_NAME,
                                         "version": APP_VERSION,
+                                        "mode": OPERATING_MODE,
+                                        "github_required": False,
                                         "meta_cloud_required": False,
                                     },
                                     extra_headers={"Set-Cookie": sess_cookie},
                                 )
                                 return
-                # Bypass GitHub Sign-In when running as Windows EXE OR when GitHub OAuth is not configured
-                if (IS_FROZEN_EXE or not GITHUB_OAUTH_ENABLED) and admin is None:
-                    print(f"[AUTH] Local session established (mode={OPERATING_MODE}, github_oauth=disabled)")
+                # Bypass GitHub Sign-In by default (EXE, source, and Render) unless ND_FORCE_GITHUB_OAUTH=true
+                if (IS_FROZEN_EXE or not GITHUB_LOGIN_REQUIRED) and admin is None:
+                    print(f"[AUTH] Local session established (mode={OPERATING_MODE}, github_oauth=optional)")
                     local_admin = ctx.db.get_admin_by_username("local_owner")
                     if not local_admin:
                         import secrets as _secrets
@@ -1166,13 +1169,15 @@ def make_handler(ctx: GatewayContext):
                         "needs_device_unlock": False,
                         "device_unlocked": device_unlocked,
                         "github_oauth_enabled": GITHUB_OAUTH_ENABLED,
-                        "github_only": True,
+                        "github_only": bool(GITHUB_LOGIN_REQUIRED and not IS_FROZEN_EXE),
                         "needs_setup": False,
                         "authenticated": admin is not None,
                         "admin": admin,
                         "brand": BRAND_NAME,
                         "app_name": APP_NAME,
                         "version": APP_VERSION,
+                        "mode": OPERATING_MODE,
+                        "github_required": bool(GITHUB_LOGIN_REQUIRED and not IS_FROZEN_EXE),
                         "meta_cloud_required": False,
                     },
                 )
@@ -1196,7 +1201,7 @@ def make_handler(ctx: GatewayContext):
                 cookie = f"{DEVICE_UNLOCK_COOKIE}={device_sig}; Path=/; HttpOnly; SameSite=Lax; Max-Age=315360000{secure_flag}"
                 import secrets as _secrets
                 raw_dev_tok = _secrets.token_urlsafe(32)
-                bypass_gh = IS_FROZEN_EXE or not GITHUB_OAUTH_ENABLED
+                bypass_gh = IS_FROZEN_EXE or not GITHUB_LOGIN_REQUIRED
                 ctx.db.create_trusted_device(
                     hash_token(raw_dev_tok),
                     device_name=self.headers.get("User-Agent", "Desktop")[:80],
