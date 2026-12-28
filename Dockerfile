@@ -16,6 +16,7 @@ ENV ND_HOST=0.0.0.0 \
     ND_DATA_DIR=/data \
     ND_OPEN_BROWSER=false \
     ND_NO_BROWSER=1 \
+    PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
     PYTHONUNBUFFERED=1
 
 VOLUME ["/data"]

@@ -76,21 +76,35 @@ def detect_available_browser() -> dict[str, Any]:
         ("chrome", Path(r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe")),
         ("msedge", Path(r"C:\Program Files\Microsoft\Edge\Application\msedge.exe")),
         ("msedge", Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe")),
+        ("chrome", Path("/usr/bin/google-chrome")),
+        ("chrome", Path("/usr/bin/google-chrome-stable")),
+        ("chromium", Path("/usr/bin/chromium")),
+        ("chromium", Path("/usr/bin/chromium-browser")),
     ]
     found: list[dict[str, str]] = []
     for channel, path in candidates:
         if path.is_file() and not any(x["channel"] == channel for x in found):
             found.append({"channel": channel, "path": str(path)})
 
-    # Also check Playwright's bundled chromium cache
-    for root in (
-        Path(os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "")),
-        Path(os.environ.get("LOCALAPPDATA", "")) / "ms-playwright",
+    # Check Playwright's bundled chromium cache (Windows + Linux + Docker/Render /ms-playwright)
+    pw_roots = [
+        Path("/ms-playwright"),
         Path.home() / ".cache" / "ms-playwright",
-    ):
-        if str(root) and root.is_dir() and any(root.glob("chromium-*")):
-            if not any(x["channel"] == "chromium" for x in found):
-                found.append({"channel": "chromium", "path": str(root)})
+    ]
+    env_pw = os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "").strip()
+    if env_pw and env_pw != "0":
+        pw_roots.insert(0, Path(env_pw))
+    local_app = os.environ.get("LOCALAPPDATA", "").strip()
+    if local_app:
+        pw_roots.append(Path(local_app) / "ms-playwright")
+
+    for root in pw_roots:
+        try:
+            if root.is_dir() and any(root.glob("chromium*")):
+                if not any(x["channel"] == "chromium" for x in found):
+                    found.append({"channel": "chromium", "path": str(root)})
+        except Exception:
+            continue
 
     return {
         "playwright_installed": playwright_ok,
@@ -568,6 +582,14 @@ class WhatsAppWebService:
             if force_new:
                 self._clear_session_dir()
             self.session_dir.mkdir(parents=True, exist_ok=True)
+            # Clean stale Chromium lock files (critical on Render/Docker container restarts)
+            for lock_name in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
+                lock_path = self.session_dir / lock_name
+                try:
+                    if lock_path.is_symlink() or lock_path.exists():
+                        lock_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
             channel = self._pick_browser_channel()
             # Match settings key 'wa_headless' (default True)
             headless_setting = (self._setting("wa_headless", "true") or "true").strip().lower()
@@ -609,22 +631,47 @@ class WhatsAppWebService:
                 "info",
                 f"Browser ({channel or 'chromium'}, headless={headless}) launched. Loading web.whatsapp.com...",
             )
-            page.goto("https://web.whatsapp.com", wait_until="domcontentloaded", timeout=45000)
+            page.goto("https://web.whatsapp.com", wait_until="domcontentloaded", timeout=60000)
 
         def is_authenticated() -> bool:
             if page is None or page.is_closed():
                 return False
             auth_selectors = [
                 "#pane-side",
+                "#side",
                 '[data-testid="chat-list"]',
+                '[data-testid="chat-list-search"]',
                 '[aria-label="Chat list"]',
+                '[aria-label="New chat"]',
+                'button[aria-label="New chat"]',
                 'span[data-icon="chat"]',
                 'div[contenteditable="true"][data-tab="3"]',
+                'div[role="textbox"][data-tab="3"]',
             ]
             for sel in auth_selectors:
                 try:
                     loc = page.locator(sel)
-                    if loc.count() > 0 and loc.first.is_visible(timeout=400):
+                    if loc.count() > 0 and loc.first.is_visible(timeout=350):
+                        return True
+                except Exception:
+                    continue
+            return False
+
+        def is_syncing_post_scan() -> bool:
+            """Detect WhatsApp Web post-scan 'Loading your chats' / syncing state."""
+            if page is None or page.is_closed():
+                return False
+            sync_selectors = [
+                'div:has-text("Loading your chats")',
+                'div:has-text("Organizing messages")',
+                'div:has-text("Downloading messages")',
+                '[data-testid="startup"]',
+                "progress",
+            ]
+            for sel in sync_selectors:
+                try:
+                    loc = page.locator(sel)
+                    if loc.count() > 0 and loc.first.is_visible(timeout=200):
                         return True
                 except Exception:
                     continue
@@ -737,6 +784,21 @@ class WhatsAppWebService:
                             "info",
                             "Live QR code captured from web.whatsapp.com. Scan with WhatsApp -> Linked Devices.",
                         )
+                    return
+
+                # 3b. Post-scan sync detection (QR disappeared, chats loading/organizing)
+                if is_syncing_post_scan():
+                    with self._lock:
+                        was_auth = self._state["connection_status"] == "authenticating"
+                    self._set_state(
+                        connection_status="authenticating",
+                        session_status="pending_qr",
+                        reconnection_status="attempting",
+                        qr_data_url=None,
+                        last_error=None,
+                    )
+                    if not was_auth:
+                        self._add_event("info", "QR scanned! WhatsApp Web is authenticating and syncing your chats...")
                     return
 
                 # 4. If previously connected and markers vanished, mark reconnecting
