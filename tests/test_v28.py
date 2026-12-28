@@ -63,6 +63,12 @@ class _MockWhatsAppService:
             "events": [],
         }
 
+    def connect(self, force_new: bool = False, wait: bool = False) -> dict:
+        return {
+            **self.get_status(include_qr=True),
+            "connection_status": "connected" if self.connected else "starting",
+        }
+
     def is_connected(self) -> bool:
         return self.connected
 
@@ -159,6 +165,25 @@ class TestWhatsAppServiceSafety(unittest.TestCase):
         self.assertIn("expect_file_chooser", src)
         self.assertIn("def shutdown(", src)
         self.assertIn("launch_persistent_context", src)
+        self.assertIn('"browser_ready"', src)
+        self.assertIn('"loading_whatsapp"', src)
+        self.assertIn("qr_ever_shown", src)
+        self.assertIn("90.0", src)
+
+    def test_async_connect_http_202(self) -> None:
+        import time as _time
+        tmp = tempfile.TemporaryDirectory()
+        wa = WhatsAppWebService(session_dir=tmp.name)
+        try:
+            t0 = _time.monotonic()
+            # Directly verify connect(wait=False) returns immediately without blocking on browser launch
+            st = wa.connect(wait=False)
+            elapsed = _time.monotonic() - t0
+            self.assertLess(elapsed, 2.0, f"connect() blocked for {elapsed:.2f}s!")
+            self.assertIn(st["connection_status"], ("starting", "browser_ready", "loading_whatsapp", "error"))
+        finally:
+            wa.shutdown()
+            tmp.cleanup()
 
 
 class TestFileValidation(unittest.TestCase):

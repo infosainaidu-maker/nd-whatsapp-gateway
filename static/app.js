@@ -133,8 +133,17 @@
   }
 
   function waPillClass(status) {
-    if (status === "connected") return "pill-ok";
-    if (status === "qr_ready" || status === "launching" || status === "reconnecting" || status === "authenticating") return "pill-warn";
+    if (status === "connected" || status === "pairing_ready") return "pill-ok";
+    if (
+      status === "qr_ready" ||
+      status === "starting" ||
+      status === "launching" ||
+      status === "browser_ready" ||
+      status === "loading_whatsapp" ||
+      status === "reconnecting" ||
+      status === "authenticating" ||
+      status === "session_expired"
+    ) return "pill-warn";
     if (status === "error") return "pill-err";
     return "pill-neutral";
   }
@@ -146,14 +155,21 @@
     const labelMap = {
       connected: "Connected",
       qr_ready: "Scan QR Code",
-      launching: "Launching Browser",
+      pairing_ready: "Pairing Code Ready",
+      starting: "Starting Browser",
+      launching: "Starting Browser",
+      browser_ready: "Browser Ready",
+      loading_whatsapp: "Loading WhatsApp",
       authenticating: "Authenticating",
       reconnecting: "Reconnecting",
+      session_expired: "QR Expired",
       error: "Error",
+      idle: "Disconnected",
       disconnected: "Disconnected",
     };
     const dot = $("#sidebar-wa-dot");
-    dot.className = "status-dot " + (st === "connected" ? "dot-online" : (st === "qr_ready" || st === "launching" || st === "reconnecting" ? "dot-warn" : "dot-offline"));
+    const isWarn = ["qr_ready", "pairing_ready", "starting", "launching", "browser_ready", "loading_whatsapp", "authenticating", "reconnecting", "session_expired"].includes(st);
+    dot.className = "status-dot " + (st === "connected" ? "dot-online" : (isWarn ? "dot-warn" : "dot-offline"));
     $("#sidebar-wa-text").textContent = labelMap[st] || st;
     const pill = $("#topbar-wa-pill");
     pill.className = "pill " + waPillClass(st);
@@ -230,8 +246,23 @@
     document.title = "ND WhatsApp Gateway | Naidu Digital";
     if (brandBlock) brandBlock.classList.remove("hidden");
     uForm.classList.add("hidden");
-    ghWrap.classList.remove("hidden");
-    $("#auth-subtitle").textContent = "Sign in with your authorized GitHub account to continue.";
+    if (opts.githubOnly && opts.githubOauthEnabled) {
+      ghWrap.classList.remove("hidden");
+      $("#auth-subtitle").textContent = "Sign in with your authorized GitHub account to continue.";
+    } else {
+      ghWrap.classList.add("hidden");
+      $("#auth-subtitle").textContent = opts.serverError
+        ? "Could not connect to the gateway. Verify it is running and retry."
+        : "Local owner session is ready. Click Retry to open the dashboard.";
+      const errEl = $("#auth-error");
+      if (errEl && !opts.serverError) {
+        errEl.className = "alert alert-warn";
+        errEl.innerHTML = `No GitHub login is required on this server. <button type="button" id="local-open-btn" class="btn btn-navy btn-sm" style="margin-left:8px;">Open Dashboard</button>`;
+        errEl.classList.remove("hidden");
+        const lb = $("#local-open-btn");
+        if (lb) lb.onclick = () => { errEl.classList.add("hidden"); boot(); };
+      }
+    }
   }
 
   // Disable right-click and common view-source/inspect shortcuts
@@ -306,23 +337,36 @@
 
   $("#topbar-refresh").addEventListener("click", () => navigate(state.view));
 
+  function startWaPoll() {
+    stopWaPoll();
+    let busy = false;
+    const tick = async () => {
+      if (busy || !state.admin || state.view !== "connection") return;
+      busy = true;
+      try {
+        const r = await api("/api/admin/whatsapp/status", { timeoutMs: 10000 });
+        if (r.ok && r.data.whatsapp) {
+          updateWaIndicators(r.data.whatsapp);
+          renderConnectionPanels(r.data.whatsapp);
+          const st = r.data.whatsapp.connection_status;
+          const active = ["starting", "launching", "browser_ready", "loading_whatsapp", "qr_ready", "authenticating", "pairing_ready", "reconnecting"].includes(st);
+          state.waTimer = setTimeout(tick, active ? 1200 : 3000);
+          return;
+        }
+      } finally {
+        busy = false;
+      }
+      state.waTimer = setTimeout(tick, 3000);
+    };
+    state.waTimer = setTimeout(tick, 800);
+  }
+
   function stopWaPoll() {
     if (state.waTimer) {
+      clearTimeout(state.waTimer);
       clearInterval(state.waTimer);
       state.waTimer = null;
     }
-  }
-
-  function startWaPoll() {
-    stopWaPoll();
-    state.waTimer = setInterval(async () => {
-      if (!state.admin || state.view !== "connection") return;
-      const r = await api("/api/admin/whatsapp/status");
-      if (r.ok) {
-        updateWaIndicators(r.data.whatsapp);
-        renderConnectionPanels(r.data.whatsapp);
-      }
-    }, 2500);
   }
 
   async function navigate(view) {
@@ -751,11 +795,19 @@
         <div style="font-weight:600; color:var(--navy-900);">Could not connect WhatsApp Web</div>
         <div class="muted small">${esc(wa.last_error || "Check browser installation and click Connect WhatsApp to retry.")}</div>
       `;
-    } else if (st === "launching" || st === "reconnecting" || st === "authenticating") {
+    } else if (["starting", "launching", "browser_ready", "loading_whatsapp", "reconnecting", "authenticating"].includes(st)) {
+      const msgMap = {
+        starting: "Starting browser worker in background...",
+        launching: "Launching browser engine...",
+        browser_ready: "Browser ready. Navigating to web.whatsapp.com...",
+        loading_whatsapp: "Loading WhatsApp Web login screen...",
+        authenticating: "QR scanned! Syncing your WhatsApp chats (auto-reloads at 35s if slow)...",
+        reconnecting: "Re-verifying WhatsApp Web session...",
+      };
       stage.innerHTML = `
-        <div class="pill pill-warn">${esc(st.toUpperCase())}</div>
-        <div style="font-weight:600; color:var(--navy-900);">Waiting for live WhatsApp Web browser state...</div>
-        <div class="muted small">Launching headless browser to fetch the authentic QR code from web.whatsapp.com. This typically takes 8–20 seconds.</div>
+        <div class="pill pill-warn">${esc(st.replace(/_/g, " ").toUpperCase())}</div>
+        <div style="font-weight:600; color:var(--navy-900);">${esc(msgMap[st] || "Waiting for live WhatsApp Web browser state...")}</div>
+        <div class="muted small">Fetching authentic state directly from web.whatsapp.com. This page updates automatically every second.</div>
       `;
     } else {
       stage.innerHTML = `
@@ -779,8 +831,8 @@
           .join("")
       : `<div class="muted small">No events yet.</div>`;
 
-    $("#btn-wa-connect").disabled = st === "connected" || st === "launching";
-    $("#btn-wa-disconnect").disabled = st === "disconnected";
+    $("#btn-wa-connect").disabled = ["connected", "starting", "launching", "browser_ready", "loading_whatsapp"].includes(st);
+    $("#btn-wa-disconnect").disabled = st === "disconnected" || st === "idle";
   }
 
   // ---- 3. API Key Management ----
@@ -2198,8 +2250,9 @@ Create a clean, reusable backend service module (sendMessage, sendPdf, sendInvoi
     try {
       const r = await api("/api/admin/auth/state", { timeoutMs: 12000 });
       if (!r.ok) {
-        showAuth(false);
+        showAuth(false, { serverError: true });
         if (authErr) {
+          authErr.className = "alert alert-danger";
           authErr.classList.remove("hidden");
           authErr.innerHTML = `${esc(r.data.message || "Could not verify session.")} <button type="button" id="boot-retry-btn" class="btn btn-cream btn-sm" style="margin-left:8px;">Retry</button>`;
           const rb = $("#boot-retry-btn");
@@ -2214,6 +2267,7 @@ Create a clean, reusable backend service module (sendMessage, sendPdf, sendInvoi
         showAuth(Boolean(r.data.needs_setup), {
           needsDeviceUnlock: Boolean(r.data.needs_device_unlock),
           githubOnly: Boolean(r.data.github_only),
+          githubOauthEnabled: Boolean(r.data.github_oauth_enabled),
         });
       }
     } finally {
@@ -2221,12 +2275,20 @@ Create a clean, reusable backend service module (sendMessage, sendPdf, sendInvoi
     }
   }
 
+  function syncOfflineBanner() {
+    const banner = $("#offline-banner");
+    if (!banner) return;
+    banner.classList.toggle("hidden", navigator.onLine !== false);
+  }
   window.addEventListener("offline", () => {
+    syncOfflineBanner();
     toast("You are offline — WhatsApp sending requires an active internet connection.", "err");
   });
   window.addEventListener("online", () => {
+    syncOfflineBanner();
     toast("Internet connection restored.", "ok");
   });
+  syncOfflineBanner();
 
   // Disable right-click and common view-source/inspect shortcuts
   document.addEventListener("contextmenu", (e) => e.preventDefault());

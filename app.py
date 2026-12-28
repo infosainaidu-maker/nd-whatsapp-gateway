@@ -16,7 +16,9 @@ from config import (
     AUTO_OPEN_BROWSER,
     BRAND_NAME,
     DB_PATH,
+    GITHUB_OAUTH_ENABLED,
     HOST,
+    OPERATING_MODE,
     PORT,
     WA_SESSION_DIR,
 )
@@ -66,6 +68,8 @@ def main() -> None:
     print(f"  Local Dashboard : {local_url}")
     print(f"  LAN / Mobile    : {lan_url}")
     print(f"  API Base URL    : {local_url}/api/v1")
+    print(f"  Operating Mode  : {OPERATING_MODE.upper()}")
+    print(f"  GitHub OAuth    : {'OPTIONAL (enabled)' if GITHUB_OAUTH_ENABLED else 'DISABLED (no GitHub login required)'}")
     print(f"  Database Path   : {DB_PATH}")
     print(f"  WA Session Dir  : {WA_SESSION_DIR}")
     print(f"  Meta Cloud API  : NOT REQUIRED")

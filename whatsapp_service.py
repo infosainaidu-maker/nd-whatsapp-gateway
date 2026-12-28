@@ -260,7 +260,16 @@ class WhatsAppWebService:
 
         with self._lock:
             cur = self._state["connection_status"]
-            if not force_new and cur in ("connected", "launching", "qr_ready", "pairing_ready", "authenticating"):
+            if not force_new and cur in (
+                "connected",
+                "starting",
+                "launching",
+                "browser_ready",
+                "loading_whatsapp",
+                "qr_ready",
+                "pairing_ready",
+                "authenticating",
+            ):
                 return self.get_status(include_qr=True)
 
         try:
@@ -269,7 +278,7 @@ class WhatsAppWebService:
             pass
 
         self._set_state(
-            connection_status="launching",
+            connection_status="starting",
             session_status="pending_qr",
             reconnection_status="attempting",
             last_error=None,
@@ -568,9 +577,13 @@ class WhatsAppWebService:
         last_poll = 0.0
         auth_sync_started_at: float | None = None
         auth_sync_reloaded = False
+        qr_ever_shown = False
 
         def close_browser() -> None:
-            nonlocal context, page, pw
+            nonlocal context, page, pw, qr_ever_shown, auth_sync_started_at, auth_sync_reloaded
+            qr_ever_shown = False
+            auth_sync_started_at = None
+            auth_sync_reloaded = False
             try:
                 if context is not None:
                     context.close()
@@ -631,7 +644,7 @@ class WhatsAppWebService:
             page = context.pages[0] if context.pages else context.new_page()
             self._set_state(
                 browser_channel=channel or "chromium",
-                connection_status="launching",
+                connection_status="browser_ready",
                 session_status="pending_qr",
                 reconnection_status="attempting",
                 last_error=None,
@@ -640,9 +653,21 @@ class WhatsAppWebService:
             )
             self._add_event(
                 "info",
-                f"Browser ({channel or 'chromium'}, headless={headless}) launched. Loading web.whatsapp.com...",
+                f"Browser ({channel or 'chromium'}, headless={headless}) ready. Loading web.whatsapp.com...",
             )
-            page.goto("https://web.whatsapp.com", wait_until="domcontentloaded", timeout=60000)
+            self._set_state(connection_status="loading_whatsapp")
+            try:
+                page.goto("https://web.whatsapp.com", wait_until="domcontentloaded", timeout=60000)
+            except Exception as nav_exc:
+                err_msg = f"Failed to load web.whatsapp.com: {nav_exc}"
+                self._set_state(
+                    connection_status="error",
+                    session_status="error",
+                    reconnection_status="failed",
+                    last_error=err_msg,
+                )
+                self._add_event("error", err_msg)
+                raise
 
         def is_authenticated() -> bool:
             """Fast single-roundtrip DOM check for live authenticated WhatsApp Web session."""
@@ -690,12 +715,15 @@ class WhatsAppWebService:
                 return False
 
         def is_syncing_post_scan() -> bool:
-            """Fast check for genuine WhatsApp Web post-scan syncing screen."""
+            """Fast check for genuine WhatsApp Web post-scan syncing screen.
+
+            Does NOT treat initial pre-QR startup <progress> bar as 'authenticating'.
+            """
             if page is None or page.is_closed():
                 return False
             try:
                 hit = page.evaluate(
-                    """() => {
+                    """(allowProgress) => {
                         const hasCanvas = Array.from(document.querySelectorAll('canvas')).some(c => {
                             const r = c.getBoundingClientRect();
                             return r.width >= 140 && r.height >= 140;
@@ -710,13 +738,16 @@ class WhatsAppWebService:
                         ) {
                             return true;
                         }
-                        const prog = document.querySelector('[data-testid="startup"], progress');
-                        if (prog) {
-                            const r = prog.getBoundingClientRect();
-                            if (r.width > 0 && r.height > 0) return true;
+                        if (allowProgress) {
+                            const prog = document.querySelector('[data-testid="startup"], progress');
+                            if (prog) {
+                                const r = prog.getBoundingClientRect();
+                                if (r.width > 0 && r.height > 0) return true;
+                            }
                         }
                         return false;
-                    }"""
+                    }""",
+                    bool(qr_ever_shown),
                 )
                 return bool(hit)
             except Exception:
@@ -734,7 +765,7 @@ class WhatsAppWebService:
                 return None
 
         def inspect_page() -> None:
-            nonlocal page, auth_sync_started_at, auth_sync_reloaded
+            nonlocal page, auth_sync_started_at, auth_sync_reloaded, qr_ever_shown
             if page is None or page.is_closed():
                 with self._lock:
                     was_active = self._state["connection_status"] not in ("disconnected", "error")
@@ -814,6 +845,7 @@ class WhatsAppWebService:
                         continue
 
                 if qr_bytes:
+                    qr_ever_shown = True
                     data_url = "data:image/png;base64," + base64.b64encode(qr_bytes).decode("ascii")
                     with self._lock:
                         changed = self._state["qr_data_url"] != data_url
@@ -850,6 +882,15 @@ class WhatsAppWebService:
                     )
                     if not was_auth:
                         self._add_event("info", "QR scanned! WhatsApp Web is authenticating and syncing your chats...")
+                    elif (now_m - auth_sync_started_at) > 90.0:
+                        self._set_state(
+                            connection_status="error",
+                            session_status="error",
+                            reconnection_status="failed",
+                            last_error="WhatsApp Web authentication sync exceeded 90s. Click Auto-Solve / Heal or Connect WhatsApp to retry.",
+                        )
+                        self._add_event("error", "Authentication sync exceeded 90s deadline; awaiting manual retry.")
+                        auth_sync_started_at = None
                     elif (now_m - auth_sync_started_at) > 35.0 and not auth_sync_reloaded:
                         auth_sync_reloaded = True
                         self._add_event("warning", "Sync took over 35s — refreshing WhatsApp Web once to complete login...")
@@ -1621,7 +1662,7 @@ class WhatsAppWebService:
             now = time.monotonic()
             with self._lock:
                 cur_st = self._state["connection_status"]
-            poll_interval = 1.0 if cur_st in ("launching", "qr_ready", "authenticating", "pairing_ready") else 2.0
+            poll_interval = 1.0 if cur_st in ("starting", "launching", "browser_ready", "loading_whatsapp", "qr_ready", "authenticating", "pairing_ready") else 2.0
             if context is not None and page is not None and (now - last_poll) >= poll_interval:
                 last_poll = now
                 inspect_page()

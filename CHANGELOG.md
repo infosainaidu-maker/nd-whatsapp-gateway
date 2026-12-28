@@ -2,6 +2,13 @@
 
 ## V28 (2.8.0) — 2026-12-28 — Complete Repair Release
 
+### Live-Tested QR State Machine & Source/Cloud Parity Fix
+- **Fixed False Pre-QR `authenticating` Bug (`whatsapp_service.py`)**: Live Playwright testing caught that WhatsApp Web's initial loading `<progress>` bar triggered `is_syncing_post_scan()` before any QR appeared (at `5.6s`). Added `qr_ever_shown` guard (reset on `close_browser()`) so pre-QR loading accurately stays `loading_whatsapp`. Verified live sequence: `starting` (`0.0s`) → `loading_whatsapp` (`2.1s`) → `qr_ready` (`19.75s`, real 7,842-byte PNG).
+- **Granular Connection States & 90s Sync Deadline (`whatsapp_service.py`, `static/app.js`)**: Added `starting`, `browser_ready`, `loading_whatsapp` states, clean navigation error reporting, and a 90s `authenticating` deadline (auto-reloads once at 35s, surfaces retryable error at 90s).
+- **Async HTTP `202` Connect Endpoint (`server.py`, `static/app.js`)**: `POST /api/admin/whatsapp/connect` calls `connect(wait=False)` and responds immediately with HTTP `202`; frontend polls every `1.2s` during active transitions.
+- **No GitHub Button When Disabled (`static/app.js`, `app.py`)**: Fixed `showAuth()` so it never displays the GitHub login button unless `githubOnly && githubOauthEnabled`. Added `Operating Mode` and `GitHub OAuth` startup banners in `app.py`.
+- **Persistent Offline Banner (`static/index.html`, `static/app.js`)**: Shows an honest offline notice when internet connectivity drops.
+
 ### Source/Cloud Parity & Async Connection Repair
 - **Async Non-Blocking `connect()` (`whatsapp_service.py`)**: `connect(wait=False)` now enqueues browser launch onto the dedicated Playwright worker thread and returns immediately instead of blocking HTTP requests for up to 35s.
 - **Frontend Auth Timeout & Recovery (`static/app.js`)**: Added `AbortController` timeouts to `api()` (12s on boot auth check, 110s on attachment uploads), single-flight `_bootInFlight` guard, clear loading text, and a Retry button on timeout/network failure so the app never hangs indefinitely on authentication.

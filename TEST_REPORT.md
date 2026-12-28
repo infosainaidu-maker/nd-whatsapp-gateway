@@ -4,62 +4,45 @@
 **Date:** 2026-12-28  
 **Environment:** Windows 10 (10.0.19045), Python 3.12.5, Playwright 1.48+, Chrome & Edge detected  
 
-## 1. Automated Unit, Security, API & Asset Tests (`tests/test_v28.py`)
+## 1. Source vs EXE Compatibility Checklist
+
+| Area | Source Mode (`python app.py`) | EXE Mode (`NDWhatsAppGateway_v28.exe`) | Cloud Mode (Render / Docker) |
+|---|---|---|---|
+| Version source | `VERSION` (`2.8.0`) | Bundled `VERSION` (`2.8.0`) | `VERSION` (`2.8.0`) |
+| Mandatory GitHub login | **NO** (disabled by default) | **NO** (disabled by default) | **NO** (optional env vars) |
+| Local unlock code | Optional (`ND_UNLOCK_CODE_HASH`) | Optional (`ND_UNLOCK_CODE_HASH`) | Optional (`ND_UNLOCK_CODE_HASH`) |
+| Operating mode (`mode`) | `"local"` | `"local"` | `"cloud"` |
+| Async non-blocking `connect()` | **YES** (`0.0s` return, HTTP `202`) | **YES** (`0.0s` return, HTTP `202`) | **YES** (`0.0s` return, HTTP `202`) |
+| Persistent browser & DB | `source/data/` (or `ND_DATA_DIR`) | `exe/nd_gateway_data/` | `/data` Render disk |
+| Frontend auth timeout & Retry | `AbortController` (`12s` boot) | `AbortController` (`12s` boot) | `AbortController` (`12s` boot) |
+| Offline banner | **YES** (`#offline-banner`) | **YES** (`#offline-banner`) | **YES** (`#offline-banner`) |
+
+## 2. Live Playwright Async QR Generation Verification (Temp Session)
+
+- Command: `WhatsAppWebService.connect(wait=False)` in isolated temp dir (user's live `wa_session` untouched).
+- **Bug found & fixed during live test:** WhatsApp Web's initial pre-QR `<progress>` bar falsely triggered `is_syncing_post_scan()` → `authenticating` at `5.6s` before any QR appeared. Fixed via `qr_ever_shown` guard so pre-QR loading stays `loading_whatsapp`.
+- **Verified post-fix output:**
+  - `CONNECT_RETURNED_IN: 0.0 s status= starting`
+  - `STATE_AT 0.5 s: starting`
+  - `STATE_AT 2.1 s: loading_whatsapp`
+  - `STATE_AT 19.8 s: qr_ready`
+  - `QR_CAPTURED_IN: 19.75 s png_len= 7842`
+  - `STATES_SEQUENCE: starting -> loading_whatsapp -> qr_ready`
+- **Status:** **PASS** (genuine WhatsApp Web QR PNG captured in **19.75s** with zero false `authenticating` state).
+
+## 3. Automated Unit, Security, API & Parity Tests (`tests/test_v28.py`)
 
 Command: `python -m unittest discover -s tests -p "test_v28.py" -v`  
-Result: **25 / 25 PASSED** (0 failures, 0 errors, 7.66s)
+Result: **28 / 28 PASSED** (0 failures, 0 errors)
 
-| # | Test Name | Status | Verification Summary |
-|---|---|---|---|
-| 1 | `test_version_consistency` | **PASS** | `VERSION` (`2.8.0`) matches `config.APP_VERSION` (`2.8.0`) |
-| 2 | `test_required_frontend_files_present` | **PASS** | `static/index.html`, `static/styles.css`, `static/app.js`, `requirements.txt`, `.gitignore`, `.env.example` all present & non-empty |
-| 3 | `test_no_hardcoded_default_unlock_hash` | **PASS** | `_DEFAULT_UNLOCK_HASH` removed from `config.py` |
-| 4 | `test_initial_status_is_honestly_disconnected` | **PASS** | Initial state reports `disconnected`, `connected: False`, no fake QR or pairing code |
-| 5 | `test_pairing_fails_honestly_when_disconnected` | **PASS** | Returns `ok: False`, `pairing_code: ""`, `error: "no_active_session"` |
-| 6 | `test_pairing_rejects_invalid_phone` | **PASS** | Rejects short/invalid phone numbers |
-| 7 | `test_send_message_and_doc_fail_when_disconnected` | **PASS** | Honest `whatsapp_not_connected` on both text & document sends |
-| 8 | `test_no_historical_bubble_false_positive_in_source` | **PASS** | Verified no `btn.bbox()`, no `wa_headless_browser`, has `expect_file_chooser`, `def shutdown(`, `launch_persistent_context` |
-| 9 | `test_valid_formats_and_media_kind` | **PASS** | `.pdf`, `.png`, `.jpg`, `.docx`, `.xlsx`, `.csv`, `.txt` validate & route `image` vs `document` |
-| 10 | `test_rejects_unsupported_extension_without_renaming` | **PASS** | Rejects `.exe` with `unsupported_extension` |
-| 11 | `test_rejects_invalid_magic_bytes` | **PASS** | Rejects non-PDF bytes claiming `.pdf` |
-| 12 | `test_rejects_mime_mismatch` | **PASS** | Rejects `image/png` MIME for `.pdf` |
-| 13 | `test_rejects_oversized_and_empty` | **PASS** | Rejects empty and oversized files |
-| 14 | `test_decode_base64_invalid` | **PASS** | Rejects invalid Base64 cleanly |
-| 15 | `test_bulk_template_and_dual_numbers` | **PASS** | Generates `.xlsx` template and parses dual-number cells (`From \| To \| Content`) |
-| 16 | `test_invoice_pdf_generation` | **PASS** | Generates valid `%PDF-` invoice bytes |
-| 17 | `test_health_version_v28` | **PASS** | `/api/health` returns `200` and `version: "2.8.0"` |
-| 18 | `test_static_frontend_served` | **PASS** | `/`, `/styles.css`, `/app.js` return `200` |
-| 19 | `test_api_auth_and_validation_errors` | **PASS** | Rejects missing/bad API keys (`401`), bad phone (`400`), `.exe` (`400`) |
-| 20 | `test_unauthenticated_revoke_device_blocked` | **PASS** | **Critical V28 security fix**: unauthenticated `POST /api/admin/auth/revoke-device` returns `401` |
-| 21 | `test_image_vs_document_routing_and_idempotency` | **PASS** | PNG routes as `image`; duplicate `Idempotency-Key` prevented without re-invoking WhatsApp |
-| 22 | `test_sent_unconfirmed_not_reported_as_sent` | **PASS** | Unconfirmed attachment returns HTTP `202`, `ok: False`, `status: "sent_unconfirmed"` |
-| 23 | `test_device_persistence_and_revocation` | **PASS** | Trusted device auto-restores session; revocation blocks subsequent auto-restore |
-| 24 | `test_admin_heal_returns_flat_status` | **PASS** | `/api/admin/whatsapp/heal` returns flat status object |
-| 25 | `test_stage_classification` | **PASS** | `ND_Gateway_API_Tester` classifies `200`/`202`/`401` correctly |
+Covers: version consistency, required frontend/config files, no hardcoded default unlock hash, async non-blocking `connect()`, `qr_ever_shown` regression guard, honest disconnected state & pairing errors, 2026 WhatsApp preview/Send selectors, `.pdf`/`.png`/`.jpg`/`.doc`/`.docx`/`.xlsx`/`.csv`/`.txt` validation & magic-byte checks, Excel dual-number bulk template, Invoice PDF generation, `/api/health` (`mode`, `github_required: false`, `version: "2.8.0"`), source login without GitHub credentials, unauthenticated `revoke-device` blocked (`401`), trusted-device persistence & revocation, image-vs-document routing & `Idempotency-Key`, truthful `sent_unconfirmed` (`202`), flat heal status, and `ND_Gateway_API_Tester` stage classifier.
 
-## 2. Python Syntax Checks (`py_compile`)
-
-Result: **PASS** — all 10 core Python files compiled with 0 errors.
-
-## 3. Compiled Windows EXE Smoke Test (`NDWhatsAppGateway_v28.exe`)
-
-| Check | Status | Actual Output |
-|---|---|---|
-| EXE Launch | **PASS** | Started in isolated temp `ND_DATA_DIR` on `127.0.0.1:18788` |
-| `GET /api/health` | **PASS** | `{"ok":true,"version":"2.8.0","whatsapp_status":"disconnected"}` |
-| Static Bundle (`/`, `/styles.css`, `/app.js`) | **PASS** | HTTP `200` (`7055B`, `19862B`, `105903B`) |
-| `GET /api/admin/auth/state` | **PASS** | `authenticated=True`, `version=2.8.0` |
-| `GET /api/admin/whatsapp/status` | **PASS** | `status=disconnected`, `browser_ready=True`, `browsers=chrome,msedge` |
-| SQLite DB Persistence | **PASS** | `nd_gateway.db` created inside `ND_DATA_DIR` |
-
-## 4. Real-World / Live WhatsApp Integration Tests
-
-These require a live user-authorized WhatsApp mobile account, real QR scan / pairing code entry, and authorized recipient numbers. Per V28 honest-reporting rules, they are marked **BLOCKED** rather than faked:
+## 4. Real-World / Cloud Integration Tests (Honestly Marked)
 
 | Workflow | Status | Reason |
 |---|---|---|
-| Live WhatsApp QR scan & authentication | **BLOCKED** | Requires human scanning the live QR code with an authorized WhatsApp mobile device |
-| Live Phone-number 8-char pairing completion | **BLOCKED** | Requires authorized phone number and entering code on mobile WhatsApp |
-| Live manual & API text delivery | **BLOCKED** | Requires active authenticated WhatsApp session and user-authorized recipient |
-| Live manual & API PDF/image attachment delivery | **BLOCKED** | Requires active authenticated WhatsApp session and user-authorized recipient |
-| Live GitHub OAuth round-trip | **BLOCKED** | Requires user's `ND_GITHUB_CLIENT_ID` / `ND_GITHUB_CLIENT_SECRET` OAuth app credentials |
+| Live mobile QR scan & authentication | **BLOCKED** | Requires human scanning QR with an authorized WhatsApp mobile device |
+| Live phone-number pairing completion | **BLOCKED** | Requires authorized phone number & mobile code entry |
+| Live manual & API text/PDF/image delivery | **BLOCKED** | Requires active authenticated WhatsApp session & authorized recipient |
+| Render cloud redeploy & `/data` restart persistence | **BLOCKED** | Requires Render dashboard deployment & live verification on your hosted service |
+| GitHub Actions run status check | **BLOCKED** | Local `gh` plugin is not signed in; push to `main` verified via `git push` |

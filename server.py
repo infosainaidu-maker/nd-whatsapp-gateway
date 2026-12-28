@@ -1125,6 +1125,7 @@ def make_handler(ctx: GatewayContext):
                                 return
                 # Bypass GitHub Sign-In when running as Windows EXE OR when GitHub OAuth is not configured
                 if (IS_FROZEN_EXE or not GITHUB_OAUTH_ENABLED) and admin is None:
+                    print(f"[AUTH] Local session established (mode={OPERATING_MODE}, github_oauth=disabled)")
                     local_admin = ctx.db.get_admin_by_username("local_owner")
                     if not local_admin:
                         import secrets as _secrets
@@ -1549,14 +1550,17 @@ def make_handler(ctx: GatewayContext):
                 return
 
             if path == "/api/admin/whatsapp/connect" and method == "POST":
-                st = ctx.wa.connect()
+                st = ctx.wa.connect(wait=False)
                 is_err = st.get("connection_status") == "error"
+                is_starting = st.get("connection_status") in ("starting", "launching", "browser_ready", "loading_whatsapp")
+                http_code = 503 if is_err else (202 if is_starting else 200)
                 self._send_json(
-                    503 if is_err else 200,
+                    http_code,
                     {
                         "ok": not is_err,
+                        "accepted": is_starting,
                         "whatsapp": st,
-                        "message": st.get("last_error") if is_err else "WhatsApp Web session launch requested.",
+                        "message": st.get("last_error") if is_err else "WhatsApp Web connection started in background.",
                     },
                 )
                 return
