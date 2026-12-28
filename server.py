@@ -336,6 +336,10 @@ def make_handler(ctx: GatewayContext):
             )
 
             tmp_dir, tmp_path = _stage_clean_temp_file(validated.filename, validated.data)
+            print(
+                f"[ATTACHMENT] Staged '{validated.filename}' ({validated.size_bytes} bytes, "
+                f"mime={validated.mime_type}, kind={validated.media_kind}) for +{to_digits}"
+            )
             send_res: dict[str, Any] = {}
             try:
                 send_res = ctx.wa.send_document(
@@ -349,6 +353,10 @@ def make_handler(ctx: GatewayContext):
                 # Keep temp file alive long enough for Chromium to finish reading on success
                 delay = 15.0 if (send_res.get("ok") or send_res.get("status") == "sent_unconfirmed") else 3.0
                 _cleanup_temp_dir_later(tmp_dir, delay_seconds=delay)
+            print(
+                f"[ATTACHMENT] Result for '{validated.filename}': status={send_res.get('status')} "
+                f"error={send_res.get('error_code') or 'none'}"
+            )
 
             states = send_res.get("states") or {}
             if send_res.get("ok") and send_res.get("status") == "sent":

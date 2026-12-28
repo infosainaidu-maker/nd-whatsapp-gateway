@@ -1132,7 +1132,7 @@
               </div>
               <div class="field">
                 <label for="doc-file">Attachment File (.pdf, .png, .jpg, .xlsx, .docx, .csv)</label>
-                <input id="doc-file" type="file" accept=".pdf,.png,.jpg,.jpeg,.xlsx,.csv,.txt,.docx" required />
+                <input id="doc-file" type="file" accept=".pdf,.png,.jpg,.jpeg,.xlsx,.csv,.txt,.doc,.docx" required />
                 <div id="doc-file-preview" class="hidden" style="margin-top:8px; padding:10px; border:1px solid var(--border); border-radius:8px; background:#fff;"></div>
               </div>
               <div class="field">
@@ -1203,6 +1203,7 @@
           reader.onerror = () => reject(new Error("Could not read file."));
           reader.readAsDataURL(file);
         });
+        const idemKey = `ui-doc-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
         const r = await api("/api/admin/documents/send", {
           method: "POST",
           body: {
@@ -1210,7 +1211,9 @@
             app_id: $("#msg-app").value,
             filename: file.name,
             file_base64: b64,
+            mime_type: file.type || "",
             caption: $("#doc-caption").value.trim(),
+            idempotency_key: idemKey,
           },
         });
         if (r.ok && r.data.status === "sent") {

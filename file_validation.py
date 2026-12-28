@@ -12,7 +12,7 @@ from pathlib import Path
 MAX_ATTACHMENT_BYTES = 16 * 1024 * 1024  # 16 MB
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg"}
-DOCUMENT_EXTENSIONS = {".pdf", ".docx", ".xlsx", ".csv", ".txt"}
+DOCUMENT_EXTENSIONS = {".pdf", ".doc", ".docx", ".xlsx", ".csv", ".txt"}
 SUPPORTED_EXTENSIONS = IMAGE_EXTENSIONS | DOCUMENT_EXTENSIONS
 
 EXPECTED_MIMES: dict[str, set[str]] = {
@@ -20,6 +20,7 @@ EXPECTED_MIMES: dict[str, set[str]] = {
     ".png": {"image/png"},
     ".jpg": {"image/jpeg", "image/jpg"},
     ".jpeg": {"image/jpeg", "image/jpg"},
+    ".doc": {"application/msword", "application/octet-stream"},
     ".docx": {
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         "application/zip",
@@ -97,6 +98,11 @@ def _detect_magic_format(data: bytes, ext: str) -> tuple[str | None, str | None]
         if not data.startswith(b"\xff\xd8\xff"):
             return None, "File content is not a valid JPEG image."
         return "image/jpeg", None
+
+    if ext == ".doc":
+        if not data.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"):
+            return None, "invalid_file_content", "File content is not a valid DOC (OLE2) document."
+        return "application/msword", None
 
     if ext in (".docx", ".xlsx"):
         if not data.startswith(b"PK\x03\x04"):

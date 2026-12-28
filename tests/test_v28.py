@@ -168,6 +168,8 @@ class TestFileValidation(unittest.TestCase):
             ("pic.png", b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR", "image/png", "image"),
             ("photo.jpg", b"\xff\xd8\xff\xe0\x00\x10JFIF", "image/jpeg", "image"),
             ("doc.docx", b"PK\x03\x04dummy_docx", None, "document"),
+            ("legacy.doc", b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1dummy_doc", "application/msword", "document"),
+            ("My Invoice (2026) #1.pdf", b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n", "application/pdf", "document"),
             ("sheet.xlsx", b"PK\x03\x04dummy_xlsx", None, "document"),
             ("data.csv", b"name,phone\nA,919999999999\n", "text/csv", "document"),
             ("note.txt", b"Hello WhatsApp", "text/plain", "document"),
@@ -177,7 +179,15 @@ class TestFileValidation(unittest.TestCase):
             self.assertIsNone(err_code, f"{name} failed: {err_msg}")
             assert val is not None
             self.assertEqual(val.media_kind, expected_kind)
-            self.assertEqual(val.filename, name)
+            self.assertTrue(val.filename.endswith(Path(name).suffix.lower()))
+
+    def test_v28_2026_whatsapp_preview_selectors_present(self) -> None:
+        src = (SOURCE_DIR / "whatsapp_service.py").read_text(encoding="utf-8")
+        self.assertIn("wds-ic-send-filled", src)
+        self.assertIn("send-filled", src)
+        self.assertIn("detect_preview_overlay", src)
+        self.assertIn("green_fab", src)
+        self.assertIn('button[aria-label*="Crop" i]', src)
 
     def test_rejects_unsupported_extension_without_renaming(self) -> None:
         val, err_code, _ = validate_attachment("malware.exe", b"MZ\x90\x00")

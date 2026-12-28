@@ -987,30 +987,99 @@ class WhatsAppWebService:
             except Exception as exc:
                 return {"ok": False, "status": "failed", "error_code": "send_exception", "error": f"WhatsApp Web send error: {exc}"}
 
-        def has_active_preview_overlay() -> bool:
+        def detect_preview_overlay() -> str | None:
+            """Detect WhatsApp Web 2026 media/document preview overlay (returns matched selector or None).
+
+            IMPORTANT: Modern WhatsApp Web renders the image/document preview editor directly
+            inside the right chat pane (NOT inside div[role="dialog"]) and uses icons like
+            wds-ic-send-filled / send-filled and editor toolbar controls (Crop, Rotate, HD, Draw, Close).
+            """
             if page is None or page.is_closed():
-                return False
+                return None
+            # Strongest selectors first: caption input, media viewer, editor toolbar, Send icon
             selectors = [
                 'div[aria-label*="Add a caption" i]',
                 'div[role="textbox"][aria-label*="caption" i]',
+                'div[aria-label*="Type a message" i][contenteditable="true"]',
                 '[data-testid="media-caption-input-container"]',
                 'div[data-animate-media-viewer="true"]',
+                'span[data-icon="wds-ic-send-filled"]',
+                'span[data-icon="send-filled"]',
+                'span[data-icon="wds-ic-send"]',
                 'button[aria-label="Send"] span[data-icon="send"]',
-                'div[role="dialog"] button[aria-label="Send"]',
+                'div[role="button"][aria-label="Send"]',
+                'button[aria-label="Send"]',
+                'div[aria-label="Send"]',
+                # Image/video editor toolbar markers (always present in 2026 WhatsApp Web preview)
+                'button[aria-label*="Crop" i]',
+                'div[role="button"][aria-label*="Crop" i]',
+                'button[aria-label*="Rotate" i]',
+                'div[role="button"][aria-label*="Rotate" i]',
+                'button[aria-label*="HD" i]',
+                'span[data-icon="hd"]',
+                'span[data-icon="media-editor-crop"]',
+                'span[data-icon="x-viewer"]',
+                'div[role="button"][aria-label="Close"]',
+                'button[aria-label="Close"]',
+                'button[aria-label="Cancel"]',
             ]
             for sel in selectors:
                 try:
                     loc = page.locator(sel)
-                    if loc.count() > 0 and loc.first.is_visible(timeout=250):
-                        return True
+                    cnt = loc.count()
+                    for i in range(min(cnt, 4)):
+                        el = loc.nth(i)
+                        if el.is_visible(timeout=200):
+                            # For plain Send selectors, make sure we're NOT matching the empty chat footer mic/send
+                            # by checking that it's a Send button OR the close/toolbar exists.
+                            if "Close" in sel or "Cancel" in sel:
+                                # Close/Cancel alone can exist in sidebars; require a second preview indicator
+                                try:
+                                    box = el.bounding_box()
+                                    if box and box["x"] > 380:
+                                        return sel
+                                except Exception:
+                                    continue
+                            elif sel in ('div[aria-label*="Type a message" i][contenteditable="true"]',):
+                                # Only count if the image/doc editor close or Send button is also on the right pane
+                                continue
+                            else:
+                                return sel
                 except Exception:
                     continue
-            return False
+
+            # JS DOM fallback: check for large right-pane green circular Send button or media editor toolbar
+            try:
+                js_hit = page.evaluate(
+                    """() => {
+                        const btns = Array.from(document.querySelectorAll('button, [role="button"], span[data-icon*="send" i]'));
+                        for (const el of btns) {
+                            const r = el.getBoundingClientRect();
+                            if (r.width === 0 || r.height === 0) continue;
+                            const label = (el.getAttribute('aria-label') || el.getAttribute('title') || el.getAttribute('data-icon') || '').toLowerCase();
+                            const bg = window.getComputedStyle(el).backgroundColor || '';
+                            const isGreen = bg.includes('0, 168, 132') || bg.includes('29, 170, 97') || bg.includes('37, 211, 102') || bg.includes('0, 128, 105') || bg.includes('33, 192, 99');
+                            if (r.left > window.innerWidth * 0.6 && r.top > window.innerHeight * 0.6 && (label.includes('send') || (isGreen && r.width >= 36 && r.height >= 36))) {
+                                return 'js_right_bottom_send:' + (label || bg);
+                            }
+                        }
+                        return null;
+                    }"""
+                )
+                if js_hit:
+                    return str(js_hit)
+            except Exception:
+                pass
+            return None
+
+        def has_active_preview_overlay() -> bool:
+            return detect_preview_overlay() is not None
 
         def select_attachment_file(file_path: str, media_kind: str) -> bool:
             """Attach file using hidden file inputs or expect_file_chooser registered BEFORE click."""
             assert page is not None
             resolved = str(Path(file_path).resolve())
+            logging.info(f"[ATTACHMENT] Selecting file path='{resolved}' media_kind='{media_kind}'")
 
             # 1. Try direct hidden <input type="file"> matching media_kind first (no OS dialog flakiness)
             input_selectors = (
@@ -1028,9 +1097,12 @@ class WhatsAppWebService:
                 try:
                     loc = page.locator(sel)
                     if loc.count() > 0:
+                        logging.info(f"[ATTACHMENT] Found direct hidden input selector='{sel}' (count={loc.count()})")
                         loc.first.set_input_files(resolved, timeout=5000)
+                        logging.info(f"[ATTACHMENT] File uploaded via direct input selector='{sel}'")
                         return True
-                except Exception:
+                except Exception as exc:
+                    logging.debug(f"[ATTACHMENT] Direct input '{sel}' failed: {exc}")
                     continue
 
             # 2. Open Attach menu and register expect_file_chooser BEFORE clicking menu item
@@ -1039,6 +1111,7 @@ class WhatsAppWebService:
                 'div[title="Attach"]',
                 'button[title="Attach"]',
                 'span[data-icon="plus"]',
+                'span[data-icon="plus-rounded"]',
                 'span[data-icon="clip"]',
             ]
             attach_clicked = False
@@ -1048,11 +1121,13 @@ class WhatsAppWebService:
                     if loc.count() > 0 and loc.first.is_visible(timeout=1000):
                         loc.first.click(timeout=3000)
                         attach_clicked = True
+                        logging.info(f"[ATTACHMENT] Opened Attach menu using selector='{sel}'")
                         break
                 except Exception:
                     continue
 
             if not attach_clicked:
+                logging.warning("[ATTACHMENT] Could not locate or click Attach button.")
                 return False
             time.sleep(0.5)
 
@@ -1061,9 +1136,12 @@ class WhatsAppWebService:
                 try:
                     loc = page.locator(sel)
                     if loc.count() > 0:
+                        logging.info(f"[ATTACHMENT] Found post-menu hidden input selector='{sel}' (count={loc.count()})")
                         loc.first.set_input_files(resolved, timeout=5000)
+                        logging.info(f"[ATTACHMENT] File uploaded via post-menu input selector='{sel}'")
                         return True
-                except Exception:
+                except Exception as exc:
+                    logging.debug(f"[ATTACHMENT] Post-menu input '{sel}' failed: {exc}")
                     continue
 
             # Register file chooser listener BEFORE clicking menu item
@@ -1076,33 +1154,44 @@ class WhatsAppWebService:
                 try:
                     btn = page.locator(m_sel)
                     if btn.count() > 0 and btn.first.is_visible(timeout=1000):
+                        logging.info(f"[ATTACHMENT] Registering expect_file_chooser BEFORE clicking '{m_sel}'")
                         with page.expect_file_chooser(timeout=8000) as fc_info:
                             btn.first.click(timeout=3000)
                         fc_info.value.set_files(resolved)
+                        logging.info(f"[ATTACHMENT] File uploaded via file_chooser triggered by '{m_sel}'")
                         return True
-                except Exception:
+                except Exception as exc:
+                    logging.debug(f"[ATTACHMENT] File chooser '{m_sel}' failed: {exc}")
                     continue
 
             # Last resort: any file input
             try:
                 loc = page.locator('input[type="file"]')
                 if loc.count() > 0:
+                    logging.info(f"[ATTACHMENT] Fallback: using last input[type='file'] (count={loc.count()})")
                     loc.last.set_input_files(resolved, timeout=5000)
                     return True
-            except Exception:
-                pass
+            except Exception as exc:
+                logging.warning(f"[ATTACHMENT] Last-resort input[type='file'] failed: {exc}")
             return False
 
         def click_preview_send() -> bool:
-            """3-layer Send button click using Playwright bounding_box()."""
+            """3-layer Send button click using Playwright bounding_box() + 2026 WhatsApp Web selectors."""
             assert page is not None
             selectors = [
                 'div[role="dialog"] button[aria-label="Send"]',
                 'div[role="dialog"] [data-testid="send"]',
                 'div[data-animate-media-viewer="true"] button[aria-label="Send"]',
+                'span[data-icon="wds-ic-send-filled"]',
+                'span[data-icon="send-filled"]',
+                'span[data-icon="wds-ic-send"]',
+                'span[data-icon="send"]',
                 '[data-testid="compose-btn-send"]',
-                'div[aria-label="Send"]',
+                'div[role="button"][aria-label="Send"]',
                 'button[aria-label="Send"]',
+                'div[aria-label="Send"]',
+                'div[role="button"][aria-label*="Send" i]',
+                'button[aria-label*="Send" i]',
             ]
             # Layer 1: Coordinate click on bottom-rightmost visible Send button
             candidates = []
@@ -1111,47 +1200,71 @@ class WhatsAppWebService:
                     loc = page.locator(sel)
                     for i in range(loc.count()):
                         el = loc.nth(i)
-                        if el.is_visible(timeout=300):
+                        if el.is_visible(timeout=250):
                             box = el.bounding_box()
-                            if box and box["width"] > 0 and box["height"] > 0:
-                                candidates.append((box["y"], box["x"], el, box))
+                            if box and box["width"] > 0 and box["height"] > 0 and box["x"] > 380:
+                                candidates.append((box["y"], box["x"], sel, el, box))
                 except Exception:
                     continue
             if candidates:
                 candidates.sort(key=lambda t: (t[0], t[1]), reverse=True)
-                _, _, best_el, box = candidates[0]
+                _, _, best_sel, best_el, box = candidates[0]
+                cx = box["x"] + box["width"] / 2.0
+                cy = box["y"] + box["height"] / 2.0
                 try:
-                    cx = box["x"] + box["width"] / 2.0
-                    cy = box["y"] + box["height"] / 2.0
                     page.mouse.click(cx, cy)
+                    logging.info(f"[ATTACHMENT] Layer 1 mouse.click Send at ({cx:.0f},{cy:.0f}) selector='{best_sel}'")
                     return True
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logging.debug(f"[ATTACHMENT] Layer 1 click failed: {exc}")
                 # Layer 2: Force click
                 try:
                     best_el.click(force=True, timeout=3000)
+                    logging.info(f"[ATTACHMENT] Layer 2 force click Send selector='{best_sel}'")
                     return True
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logging.debug(f"[ATTACHMENT] Layer 2 force click failed: {exc}")
 
-            # Layer 3: Direct DOM click fallback
+            # Layer 3: Direct DOM click fallback (including bottom-right green circular button)
             try:
-                clicked = page.evaluate(
+                hit = page.evaluate(
                     """() => {
-                        const btns = Array.from(document.querySelectorAll('button[aria-label="Send"], [role="button"][aria-label="Send"], [data-testid="send"]'));
-                        for (const b of btns.reverse()) {
+                        const direct = Array.from(document.querySelectorAll(
+                            'button[aria-label="Send"], [role="button"][aria-label="Send"], ' +
+                            'button[aria-label*="Send" i], [role="button"][aria-label*="Send" i], ' +
+                            '[data-testid="send"], span[data-icon="wds-ic-send-filled"], ' +
+                            'span[data-icon="send-filled"], span[data-icon="send"]'
+                        ));
+                        for (const b of direct.reverse()) {
                             const r = b.getBoundingClientRect();
-                            if (r.width > 0 && r.height > 0) {
-                                b.click();
-                                return true;
+                            if (r.width > 0 && r.height > 0 && r.left > window.innerWidth * 0.4) {
+                                const target = b.closest('button, [role="button"]') || b;
+                                target.click();
+                                return 'direct:' + (b.getAttribute('aria-label') || b.getAttribute('data-icon') || 'send');
                             }
                         }
-                        return false;
+                        // Fallback: bright green circular button in bottom-right corner
+                        const allBtns = Array.from(document.querySelectorAll('button, [role="button"]'));
+                        for (const el of allBtns.reverse()) {
+                            const r = el.getBoundingClientRect();
+                            if (r.width < 36 || r.height < 36) continue;
+                            if (r.left < window.innerWidth * 0.7 || r.top < window.innerHeight * 0.7) continue;
+                            const bg = window.getComputedStyle(el).backgroundColor || '';
+                            if (bg.includes('0, 168, 132') || bg.includes('29, 170, 97') || bg.includes('37, 211, 102') || bg.includes('0, 128, 105') || bg.includes('33, 192, 99')) {
+                                el.click();
+                                return 'green_fab:' + bg;
+                            }
+                        }
+                        return null;
                     }"""
                 )
-                return bool(clicked)
-            except Exception:
-                return False
+                if hit:
+                    logging.info(f"[ATTACHMENT] Layer 3 DOM click Send ({hit})")
+                    return True
+            except Exception as exc:
+                logging.debug(f"[ATTACHMENT] Layer 3 DOM click failed: {exc}")
+            logging.warning("[ATTACHMENT] All 3 Send button click layers failed.")
+            return False
 
         def do_send_document(recipient: str, file_path: str, caption: str, filename: str, media_kind: str) -> dict[str, Any]:
             states: dict[str, bool] = {
@@ -1206,14 +1319,17 @@ class WhatsAppWebService:
                     }
                 states["file_attached"] = True
 
-                # 3. Wait for preview overlay
+                # 3. Wait for preview overlay (logs exact matched selector)
                 prev_deadline = time.monotonic() + PREVIEW_DEADLINE_SECONDS
                 preview_visible = False
+                matched_preview_sel = None
                 while time.monotonic() < prev_deadline:
-                    if has_active_preview_overlay():
+                    matched_preview_sel = detect_preview_overlay()
+                    if matched_preview_sel:
                         preview_visible = True
+                        logging.info(f"[ATTACHMENT] Preview detected for '{filename}' via '{matched_preview_sel}'")
                         break
-                    time.sleep(0.5)
+                    time.sleep(0.4)
 
                 if not preview_visible:
                     return {

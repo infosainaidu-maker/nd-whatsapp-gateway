@@ -2,6 +2,15 @@
 
 ## V28 (2.8.0) — 2026-12-28 — Complete Repair Release
 
+### Attachment Preview Patch (Post-Screenshot Diagnosis)
+- **Fixed WhatsApp Web 2026 Media Preview Detection (`whatsapp_service.py`)**:
+  - Live diagnostic screenshot (`last_doc_error.png`) proved `2616650.jpg` uploaded and opened the full image editor with the green Send button visible, yet `has_active_preview_overlay()` returned `False` (causing 30s timeout: `"Media preview did not appear"`).
+  - Replaced with `detect_preview_overlay()` supporting modern WhatsApp Web non-dialog right-pane previews (`wds-ic-send-filled`, `send-filled`, `Crop`/`Rotate`/`HD` toolbar controls, right-pane `Close`/`Cancel`, and bottom-right green Send FAB fallback).
+- **Enhanced 3-Layer Send Click (`whatsapp_service.py`)**: Added `wds-ic-send-filled`, `send-filled`, case-insensitive `aria-label*="Send"`, right-pane coordinate filtering, and green circular Send FAB JS fallback.
+- **Added `.doc` (OLE2) Validation (`file_validation.py`, `static/app.js`)**: Verified `\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1` header and added `.doc` to the file input `accept` list.
+- **Frontend Duplicate-Send Guard (`static/app.js`)**: Added per-submit `Idempotency-Key` and `mime_type` on manual attachment sends.
+- **Diagnostic Stage Logging (`whatsapp_service.py`, `server.py`)**: Logs staged filename/size/MIME/kind, attach menu open, hidden input / file chooser method, matched preview selector, Send click layer, and final truthful status (never logs secrets or file contents).
+
 ### Critical Repairs
 - **Playwright Lifecycle & Thread Safety (`whatsapp_service.py`)**:
   - Removed premature `pw.stop()` inside `connect()` that killed the browser/page mid-session.
