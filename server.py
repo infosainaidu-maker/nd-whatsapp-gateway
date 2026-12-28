@@ -1442,19 +1442,27 @@ def make_handler(ctx: GatewayContext):
 
             if path == "/api/admin/auth/revoke-device" and method == "POST":
                 tok = self._extract_session_token()
+                admin_caller = ctx.db.get_session_admin(hash_token(tok)) if tok else None
+                dev_cookie = (self._cookie_value(DEVICE_TOKEN_COOKIE) or "").strip()
+                caller_dev = ctx.db.get_trusted_device(hash_token(dev_cookie)) if dev_cookie else None
+                if not admin_caller and not caller_dev:
+                    self._send_json(401, {"ok": False, "error": "unauthorized", "message": "Admin session or valid trusted-device token required."})
+                    return
+                data, _ = self._read_json()
+                revoke_all = bool(admin_caller and isinstance(data, dict) and data.get("revoke_all", True))
                 if tok:
                     ctx.db.delete_session(hash_token(tok))
-                dev_cookie = (self._cookie_value(DEVICE_TOKEN_COOKIE) or "").strip()
                 if dev_cookie:
                     ctx.db.revoke_trusted_device(hash_token(dev_cookie))
                 local_dev = load_local_device_token(RUNTIME_DIR)
                 if local_dev and local_dev.get("device_token"):
                     ctx.db.revoke_trusted_device(hash_token(str(local_dev["device_token"])))
-                ctx.db.revoke_all_trusted_devices()
-                ctx.db.delete_all_sessions()
+                if revoke_all:
+                    ctx.db.revoke_all_trusted_devices()
+                    ctx.db.delete_all_sessions()
                 clear_local_device_token(RUNTIME_DIR)
                 secure_flag = "; Secure" if self._is_https() else ""
-                raw = json.dumps({"ok": True, "device_revoked": True}).encode("utf-8")
+                raw = json.dumps({"ok": True, "device_revoked": True, "revoked_all": revoke_all}).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(raw)))
@@ -1469,6 +1477,17 @@ def make_handler(ctx: GatewayContext):
             # All routes below require admin session
             admin = self._require_admin()
             if not admin:
+                return
+
+            if path == "/api/admin/auth/devices" and method == "GET":
+                include_revoked = (query.get("include_revoked") or ["0"])[0] in ("1", "true")
+                self._send_json(200, {"ok": True, "devices": ctx.db.list_trusted_devices(include_revoked=include_revoked)})
+                return
+
+            m_dev = re.match(r"^/api/admin/auth/devices/([^/]+)$", path)
+            if m_dev and method == "DELETE":
+                ok = ctx.db.revoke_trusted_device_by_id(m_dev.group(1))
+                self._send_json(200 if ok else 404, {"ok": ok, "message": "Trusted device revoked." if ok else "Device not found or already revoked."})
                 return
 
             if path == "/api/admin/auth/change-password" and method == "POST":
@@ -1515,7 +1534,15 @@ def make_handler(ctx: GatewayContext):
 
             if path == "/api/admin/whatsapp/connect" and method == "POST":
                 st = ctx.wa.connect()
-                self._send_json(200, {"ok": True, "whatsapp": st})
+                is_err = st.get("connection_status") == "error"
+                self._send_json(
+                    503 if is_err else 200,
+                    {
+                        "ok": not is_err,
+                        "whatsapp": st,
+                        "message": st.get("last_error") if is_err else "WhatsApp Web session launch requested.",
+                    },
+                )
                 return
 
             if path == "/api/admin/whatsapp/disconnect" and method == "POST":
@@ -1527,7 +1554,19 @@ def make_handler(ctx: GatewayContext):
 
             if path == "/api/admin/whatsapp/heal" and method == "POST":
                 st = ctx.wa.heal_session()
-                self._send_json(200, {"ok": True, "whatsapp": st, "message": "Auto-Solver ran session recovery."})
+                is_err = st.get("connection_status") == "error"
+                self._send_json(
+                    503 if is_err else 200,
+                    {
+                        "ok": not is_err,
+                        "whatsapp": st,
+                        "message": st.get("last_error") if is_err else "Auto-Solver ran session recovery.",
+                    },
+                )
+                return
+
+            if path == "/api/admin/whatsapp/training/status" and method == "GET":
+                self._send_json(200, ctx.wa.check_training_mode_status())
                 return
 
             if path == "/api/admin/whatsapp/preview" and method == "GET":
@@ -1937,6 +1976,21 @@ def make_handler(ctx: GatewayContext):
                     return
                 app_id = str(data.get("app_id", "")).strip() or None
                 ref_id = str(data.get("reference_id", "")).strip() or "admin_console"
+                idem_key = self._extract_idempotency_key(data)
+                if idem_key:
+                    existing = ctx.db.get_message_by_idempotency(idem_key, app_id=app_id)
+                    if existing and existing.get("status") in ("sent", "sent_unconfirmed", "processing"):
+                        st = existing["status"]
+                        self._send_json(
+                            200 if st == "sent" else 202,
+                            {
+                                "ok": st == "sent",
+                                "duplicate_prevented": True,
+                                "status": st,
+                                "message": existing,
+                            },
+                        )
+                        return
                 send_res = ctx.wa.send_message(to_digits, message)
                 if send_res.get("ok"):
                     rec = ctx.db.record_message(
@@ -1946,9 +2000,23 @@ def make_handler(ctx: GatewayContext):
                         kind="text",
                         app_id=app_id,
                         reference_id=ref_id,
+                        idempotency_key=idem_key,
                         sent_at=send_res.get("sent_at"),
                     )
-                    self._send_json(200, {"ok": True, "message": rec})
+                    self._send_json(200, {"ok": True, "status": "sent", "message": rec})
+                elif send_res.get("status") == "sent_unconfirmed":
+                    err_msg = send_res.get("error", "Message submitted but outgoing bubble not confirmed.")
+                    rec = ctx.db.record_message(
+                        recipient=f"+{to_digits}",
+                        body=message,
+                        status="sent_unconfirmed",
+                        kind="text",
+                        app_id=app_id,
+                        reference_id=ref_id,
+                        idempotency_key=idem_key,
+                        error_message=err_msg,
+                    )
+                    self._send_json(202, {"ok": False, "uncertain": True, "error": "sent_unconfirmed", "status": "sent_unconfirmed", "message": err_msg, "record": rec})
                 else:
                     err_code = send_res.get("error_code", "send_failed")
                     err_msg = send_res.get("error", "Message delivery failed.")

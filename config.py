@@ -8,7 +8,22 @@ from pathlib import Path
 
 APP_NAME = "ND WhatsApp Gateway"
 BRAND_NAME = "NAIDU DIGITAL"
-APP_VERSION = "2.0.8"
+
+
+def _read_version() -> str:
+    """Single authoritative version read from VERSION file."""
+    for base in (
+        Path(getattr(sys, "_MEIPASS", "")) if getattr(sys, "frozen", False) else None,
+        Path(__file__).resolve().parent,
+    ):
+        if base and (base / "VERSION").is_file():
+            text = (base / "VERSION").read_text(encoding="utf-8", errors="ignore").strip()
+            if text:
+                return text.split()[0]
+    return "2.8.0"
+
+
+APP_VERSION = _read_version()
 
 
 def get_bundle_dir() -> Path:
@@ -72,14 +87,13 @@ PORT = int(os.environ.get("PORT") or os.environ.get("ND_PORT", "8787"))
 PUBLIC_BASE_URL = os.environ.get("ND_PUBLIC_BASE_URL", "").rstrip("/")
 ALLOW_CORS_ORIGINS = os.environ.get("ND_CORS_ORIGINS", "*")
 AUTO_OPEN_BROWSER = os.environ.get("ND_OPEN_BROWSER", "true").lower() in ("1", "true", "yes")
-ADMIN_SESSION_TTL_HOURS = int(os.environ.get("ND_SESSION_TTL_HOURS", "87600"))
+ADMIN_SESSION_TTL_HOURS = int(os.environ.get("ND_SESSION_TTL_HOURS", "720"))
 API_KEY_PREFIX = "ndwhatsapp_"
 MAX_BODY_BYTES = int(os.environ.get("ND_MAX_BODY_BYTES", str(24 * 1024 * 1024)))
 
-# Owner-only GitHub OAuth 2.0 + Device Unlock Gate (override via environment variables anytime).
-# Default stores ONLY a one-way SHA-256 digest (never plaintext).
-_DEFAULT_UNLOCK_HASH = "f64108fe54388d35d93a2e11c790f27fdfa9dab055959b52f9ea8ee5fb68d8b6"
-UNLOCK_CODE_HASH = (os.environ.get("ND_UNLOCK_CODE_HASH") or _DEFAULT_UNLOCK_HASH).strip().lower()
+# Owner-only GitHub OAuth 2.0 + Device Unlock Gate (configured strictly via environment variables).
+# Never hardcode plaintext passwords, access codes, or default OAuth credentials.
+UNLOCK_CODE_HASH = os.environ.get("ND_UNLOCK_CODE_HASH", "").strip().lower()
 GITHUB_CLIENT_ID = os.environ.get("ND_GITHUB_CLIENT_ID", "").strip()
 GITHUB_CLIENT_SECRET = os.environ.get("ND_GITHUB_CLIENT_SECRET", "").strip()
 GITHUB_REDIRECT_URI = os.environ.get("ND_GITHUB_REDIRECT_URI", "").strip().rstrip("/")

@@ -347,6 +347,24 @@ class Database:
     def revoke_all_trusted_devices(self) -> None:
         self.execute("UPDATE trusted_devices SET revoked_at = ? WHERE revoked_at IS NULL", (utc_now_iso(),))
 
+    def list_trusted_devices(self, include_revoked: bool = False) -> list[dict[str, Any]]:
+        if include_revoked:
+            return self.query_all(
+                "SELECT id, device_name, github_login, created_at, last_used_at, expires_at, revoked_at "
+                "FROM trusted_devices ORDER BY last_used_at DESC"
+            )
+        return self.query_all(
+            "SELECT id, device_name, github_login, created_at, last_used_at, expires_at, revoked_at "
+            "FROM trusted_devices WHERE revoked_at IS NULL ORDER BY last_used_at DESC"
+        )
+
+    def revoke_trusted_device_by_id(self, dev_id: str) -> bool:
+        cur = self.execute(
+            "UPDATE trusted_devices SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
+            (utc_now_iso(), dev_id),
+        )
+        return cur.rowcount > 0
+
     # ---------- Settings ----------
 
     def get_settings(self) -> dict[str, str]:

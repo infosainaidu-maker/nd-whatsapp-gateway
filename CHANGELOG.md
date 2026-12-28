@@ -1,16 +1,42 @@
 # Changelog
 
-## V26 (2.0.6) — 2026-12-27
+## V28 (2.8.0) — 2026-12-28 — Complete Repair Release
 
-### Bug Fixes
-- **Attachment Delivery Verification (`whatsapp_service.py`)**: Eliminated false-positive `sent` status when the media preview overlay closes without an outgoing message bubble appearing in the chat. Now returns truthful `sent_unconfirmed` (HTTP 202) if preview closes without bubble confirmation.
-- **Duplicate Send Prevention (`whatsapp_service.py`, `database.py`, `server.py`)**: Removed rapid multi-click + unconditional `Enter` press in retry loop. Added `Idempotency-Key` header/field support and SQLite `idempotency_key` deduplication for `/api/v1/messages/send`, `/api/v1/documents/send`, `/api/admin/documents/send`, and `/api/admin/invoices/send`.
-- **Image vs Document Attachment Routing (`file_validation.py`, `whatsapp_service.py`)**: Images (`PNG`, `JPG`, `JPEG`) are now routed through WhatsApp's Photos/Media input/chooser so they send as normal WhatsApp photos rather than documents; `PDF`, `DOCX`, `XLSX`, `CSV`, `TXT` use the Document flow.
-- **File Validation & Cleanup (`file_validation.py`, `server.py`)**: Added extension whitelist, magic-byte content verification, MIME type checking, 16 MB size validation, and strict Base64 decoding. Unknown extensions are rejected instead of silently renamed to `.pdf`.
-- **Persistent Device & GitHub Auth (`device_auth.py`, `database.py`, `server.py`)**: Added `trusted_devices` table, DPAPI/HMAC-protected local `.device_auth.dat`, automatic session restoration across restarts, and `POST /api/admin/auth/revoke-device`.
-- **Dashboard & API Status Accuracy (`static/app.js`, `server.py`)**: Dashboard and API now surface `sent`, `sent_unconfirmed`, and `failed` with structured `states`, `message_id`, `filename`, and `error_code`.
+### Critical Repairs
+- **Playwright Lifecycle & Thread Safety (`whatsapp_service.py`)**:
+  - Removed premature `pw.stop()` inside `connect()` that killed the browser/page mid-session.
+  - Moved all Playwright operations onto a single dedicated worker thread with a thread-safe command queue (`queue.Queue`) to eliminate greenlet/thread-affinity crashes.
+  - Switched to `launch_persistent_context(user_data_dir=session_dir)` with Chrome → Edge → bundled Chromium fallback.
+  - Added clean `shutdown()` method called on exit.
+- **Connection Status Accuracy (`whatsapp_service.py`)**:
+  - Removed false-positive check treating historical outgoing message bubbles (`_count_outgoing_messages() > 0`) as evidence of live authentication.
+  - Implemented strict live session markers (`#pane-side`, `[data-testid="chat-list"]`, `[aria-label="Chat list"]`, `span[data-icon="chat"]`) and honest states (`disconnected`, `launching`, `qr_ready`, `pairing_ready`, `authenticating`, `connected`, `reconnecting`, `session_expired`, `error`).
+- **Genuine QR Login (`whatsapp_service.py`)**:
+  - Captures real WhatsApp Web QR canvas PNG as `qr_data_url` with expiration detection and refresh. Never generates fake QR codes.
+- **Phone-Number Pairing Code Rebuild (`whatsapp_service.py`)**:
+  - Replaced placeholder that returned `ok: True` with an empty code.
+  - Implemented genuine "Link with phone number" DOM flow reading the real 8-character code from WhatsApp Web. Never returns `ok: True` with an empty code.
+- **Attachment Sending Engine Repair (`whatsapp_service.py`)**:
+  - Fixed bug where `send_document()` ignored `to_digits` and `caption`.
+  - Fixed `btn.bbox()` `AttributeError` → `bounding_box()`.
+  - Fixed `_select_file()` to handle hidden `<input type="file">` elements and register `page.expect_file_chooser()` BEFORE clicking the Attach menu option.
+  - Fixed inverted `_has_media_preview()` check and millisecond `wait_for(timeout=3)` bug.
+  - Unified validation through `file_validation.py` (16 MB limit, magic-byte & MIME checks).
+  - Enforces outgoing message bubble delta confirmation; preview close alone returns truthful `sent_unconfirmed` (HTTP 202).
+  - Matched settings key `wa_headless` (previously mismatched `wa_headless_browser`).
 
-### Additions
-- Standalone `ND_Gateway_API_Tester/` desktop tool.
-- Automated test suite in `tests/test_v26.py`.
-- `V26_TEST_REPORT.md` and `VERSION` file.
+### Security & Authentication Repairs
+- **Unauthenticated Device Revoke Fix (`server.py`)**: `POST /api/admin/auth/revoke-device` now requires a valid admin session or caller trusted-device token; only authenticated admins can revoke all devices.
+- **Removed Hardcoded Default Unlock Hash (`config.py`)**: `ND_UNLOCK_CODE_HASH` is configured strictly via environment variable.
+- **Per-Install Fallback Seal Key (`device_auth.py`)**: Non-Windows HMAC fallback now uses a random `.device_seal.key` file instead of a predictable string.
+- **Trusted Devices API & UI (`database.py`, `server.py`, `static/app.js`)**: Added `GET /api/admin/auth/devices`, `DELETE /api/admin/auth/devices/<id>`, and Trusted Devices management panel in Settings.
+- **Admin Message Idempotency & Status Parity (`server.py`)**: Added `Idempotency-Key` support and truthful `sent_unconfirmed` (HTTP 202) to `POST /api/admin/messages/send`.
+- **Flat Heal Response (`server.py`)**: `POST /api/admin/whatsapp/heal` now returns a flat status dict matching frontend expectations.
+
+### Restored Files & Infrastructure
+- Restored missing `static/` (`index.html`, `styles.css`, `app.js`), `requirements.txt`, `ND_Gateway_API_Tester/`, Docker/Render/autostart files.
+- Fixed single-line escaped `.gitignore`.
+- Unified authoritative version `2.8.0` across `VERSION`, `config.py`, `build_exe_v28.py`, and CI.
+- Added comprehensive `tests/test_v28.py` and `.github/workflows/ci.yml`.
+- Added attachment file preview & remove button and `pairing_ready`/`session_expired`/`error` UI states in `static/app.js`.
+- Added `build_exe_v28.py` to produce `exe/NDWhatsAppGateway_v28.exe`.

@@ -68,9 +68,24 @@ def _dpapi_unprotect(enc: bytes) -> bytes | None:
         return None
 
 
-def _seal_key() -> bytes:
-    seed = f"{UNLOCK_CODE_HASH}:{os.environ.get('COMPUTERNAME', 'local')}:nd-v26".encode("utf-8")
-    return hashlib.sha256(seed).digest()
+def _seal_key(runtime_dir: Path | None = None) -> bytes:
+    if UNLOCK_CODE_HASH:
+        seed = f"{UNLOCK_CODE_HASH}:{os.environ.get('COMPUTERNAME', 'local')}:nd-v28".encode("utf-8")
+        return hashlib.sha256(seed).digest()
+    base = Path(runtime_dir) if runtime_dir else RUNTIME_DIR
+    base.mkdir(parents=True, exist_ok=True)
+    key_path = base / ".device_seal.key"
+    if key_path.is_file():
+        raw = key_path.read_bytes().strip()
+        if len(raw) >= 32:
+            return hashlib.sha256(raw).digest()
+    import secrets
+    new_key = secrets.token_bytes(32)
+    try:
+        key_path.write_bytes(new_key)
+    except Exception:
+        pass
+    return hashlib.sha256(new_key).digest()
 
 
 def save_local_device_token(
@@ -87,7 +102,7 @@ def save_local_device_token(
     if enc is not None:
         wrapper = {"mode": "dpapi", "blob": base64.b64encode(enc).decode("ascii")}
     else:
-        sig = hmac.new(_seal_key(), payload, "sha256").hexdigest()
+        sig = hmac.new(_seal_key(runtime_dir), payload, "sha256").hexdigest()
         wrapper = {"mode": "hmac", "blob": base64.b64encode(payload).decode("ascii"), "sig": sig}
     try:
         _store_path(runtime_dir).write_text(json.dumps(wrapper), encoding="utf-8")
@@ -110,7 +125,7 @@ def load_local_device_token(runtime_dir: Path | None = None) -> dict[str, Any] |
             if not raw:
                 return None
         elif mode == "hmac":
-            expected = hmac.new(_seal_key(), blob, "sha256").hexdigest()
+            expected = hmac.new(_seal_key(runtime_dir), blob, "sha256").hexdigest()
             if not hmac.compare_digest(str(wrapper.get("sig", "")), expected):
                 return None
             raw = blob

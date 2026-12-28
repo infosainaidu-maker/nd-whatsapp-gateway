@@ -1,0 +1,2195 @@
+/* ND WhatsApp Gateway — Naidu Digital
+   Frontend SPA Controller (no fake data, no fake QR, no exposed secrets) */
+
+(function () {
+  "use strict";
+
+  const state = {
+    view: "dashboard",
+    admin: null,
+    needsSetup: false,
+    baseUrl: `${window.location.origin}/api/v1`,
+    wa: null,
+    waTimer: null,
+    apps: [],
+    keys: [],
+    docsTab: "overview",
+  };
+
+  const VIEW_META = {
+    dashboard: { title: "Dashboard", subtitle: "Live status, API metrics, and gateway health" },
+    connection: { title: "WhatsApp Connection", subtitle: "Authorized QR-based WhatsApp Web session manager" },
+    keys: { title: "API Key Management", subtitle: "Create, copy once, monitor, and revoke independent API keys" },
+    applications: { title: "Applications", subtitle: "Create, edit, disable, or delete external projects like Naidu Nexus" },
+    messages: { title: "Message Management", subtitle: "Dispatch real test & regular messages via WhatsApp Web" },
+    bulk: { title: "Bulk Excel Send", subtitle: "Upload Excel/CSV (From | To [dual supported] | Content) — messages only" },
+    formats: { title: "Formats & Invoice PDF", subtitle: "Setup Hospital, School, Shop profiles and generate/send Invoice PDFs" },
+    otp: { title: "OTP Management", subtitle: "Cryptographically generated, hashed OTP send & verify console" },
+    history: { title: "Message History", subtitle: "Searchable delivery ledger with CSV export" },
+    docs: { title: "API Documentation", subtitle: "REST v1 reference, .env integration, and live API tester" },
+    settings: { title: "Settings", subtitle: "Gateway URL, OTP defaults, browser engine, and security" },
+  };
+
+  // ---- Utilities ----
+  const $ = (sel, root = document) => root.querySelector(sel);
+  const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+
+  function esc(val) {
+    return String(val ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function fmtDate(iso) {
+    if (!iso) return "—";
+    try {
+      const d = new Date(iso);
+      return Number.isNaN(d.getTime()) ? esc(iso) : d.toLocaleString();
+    } catch {
+      return esc(iso);
+    }
+  }
+
+  function fmtUptime(sec) {
+    sec = Number(sec || 0);
+    const h = Math.floor(sec / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    const s = sec % 60;
+    if (h > 0) return `${h}h ${m}m`;
+    if (m > 0) return `${m}m ${s}s`;
+    return `${s}s`;
+  }
+
+  function toast(message, kind = "info") {
+    const el = document.createElement("div");
+    el.className = `toast ${kind}`;
+    el.textContent = message;
+    $("#toast-root").appendChild(el);
+    setTimeout(() => el.remove(), 4200);
+  }
+
+  async function copyText(text, label = "Copied to clipboard") {
+    try {
+      await navigator.clipboard.writeText(text);
+      toast(label, "ok");
+    } catch {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      ta.remove();
+      toast(label, "ok");
+    }
+  }
+
+  async function api(path, opts = {}) {
+    const headers = Object.assign({ "Content-Type": "application/json" }, opts.headers || {});
+    const res = await fetch(path, {
+      method: opts.method || "GET",
+      headers,
+      credentials: "same-origin",
+      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+    });
+    let data = {};
+    try {
+      data = await res.json();
+    } catch {
+      data = { ok: false, message: `Unexpected response (HTTP ${res.status})` };
+    }
+    if (res.status === 401 && path.startsWith("/api/admin/") && !path.includes("/auth/")) {
+      state.admin = null;
+      showAuth(false);
+    }
+    return { status: res.status, ok: res.ok && data.ok !== false, data };
+  }
+
+  function waPillClass(status) {
+    if (status === "connected") return "pill-ok";
+    if (status === "qr_ready" || status === "launching" || status === "reconnecting" || status === "authenticating") return "pill-warn";
+    if (status === "error") return "pill-err";
+    return "pill-neutral";
+  }
+
+  function updateWaIndicators(wa) {
+    if (!wa) return;
+    state.wa = wa;
+    const st = wa.connection_status || "disconnected";
+    const labelMap = {
+      connected: "Connected",
+      qr_ready: "Scan QR Code",
+      launching: "Launching Browser",
+      authenticating: "Authenticating",
+      reconnecting: "Reconnecting",
+      error: "Error",
+      disconnected: "Disconnected",
+    };
+    const dot = $("#sidebar-wa-dot");
+    dot.className = "status-dot " + (st === "connected" ? "dot-online" : (st === "qr_ready" || st === "launching" || st === "reconnecting" ? "dot-warn" : "dot-offline"));
+    $("#sidebar-wa-text").textContent = labelMap[st] || st;
+    const pill = $("#topbar-wa-pill");
+    pill.className = "pill " + waPillClass(st);
+    pill.textContent = `WA: ${labelMap[st] || st}`;
+  }
+
+  // ---- Modal ----
+  function openModal({ title, bodyHtml, footerHtml = "", wide = false, onMount = null }) {
+    $("#modal-title").textContent = title;
+    $("#modal-body").innerHTML = bodyHtml;
+    $("#modal-footer").innerHTML = footerHtml;
+    const dlg = $(".modal-dialog", $("#modal-root"));
+    if (dlg) dlg.classList.toggle("modal-wide", Boolean(wide));
+    $("#modal-root").classList.remove("hidden");
+    if (onMount) onMount($("#modal-root"));
+  }
+  function closeModal() {
+    $("#modal-root").classList.add("hidden");
+    const dlg = $(".modal-dialog", $("#modal-root"));
+    if (dlg) dlg.classList.remove("modal-wide");
+    $("#modal-body").innerHTML = "";
+    $("#modal-footer").innerHTML = "";
+  }
+  $("#modal-close").addEventListener("click", closeModal);
+  $("#modal-backdrop").addEventListener("click", closeModal);
+
+  // ---- Auth Flow ----
+  function showAuth(needsSetup, opts = {}) {
+    state.needsSetup = needsSetup;
+    stopWaPoll();
+    $("#app-shell").classList.add("hidden");
+    $("#auth-screen").classList.remove("hidden");
+    $("#auth-error").classList.add("hidden");
+    const uErr = $("#unlock-error");
+    const ghErr = $("#github-auth-error");
+    if (uErr) uErr.classList.add("hidden");
+    if (ghErr) ghErr.classList.add("hidden");
+
+    const params = new URLSearchParams(window.location.search);
+    const authError = params.get("auth_error");
+    if (authError) {
+      const msgMap = {
+        unauthorized_github_account: "Access denied. Only the authorized owner GitHub account can sign in.",
+        device_locked: "Device is locked. Enter the access code first.",
+        invalid_oauth_state: "Security verification failed. Please try again.",
+        github_not_configured: "GitHub Sign-In is not configured on this server yet.",
+        github_auth_failed: "GitHub Sign-In failed. Please try again.",
+        token_exchange_failed: "Could not complete GitHub token exchange.",
+      };
+      const friendly = msgMap[authError] || `Authentication error: ${authError}`;
+      if (opts.githubOnly && ghErr) {
+        ghErr.textContent = friendly;
+        ghErr.classList.remove("hidden");
+      } else {
+        $("#auth-error").textContent = friendly;
+        $("#auth-error").classList.remove("hidden");
+      }
+      window.history.replaceState({}, document.title, window.location.pathname);
+    }
+
+    const uForm = $("#unlock-form");
+    const ghWrap = $("#github-auth-wrap");
+    const brandBlock = $("#auth-brand-block");
+
+    if (opts.needsDeviceUnlock) {
+      document.title = "Access";
+      if (brandBlock) brandBlock.classList.add("hidden");
+      uForm.classList.remove("hidden");
+      ghWrap.classList.add("hidden");
+      $("#auth-subtitle").textContent = "";
+      return;
+    }
+
+    document.title = "ND WhatsApp Gateway | Naidu Digital";
+    if (brandBlock) brandBlock.classList.remove("hidden");
+    uForm.classList.add("hidden");
+    ghWrap.classList.remove("hidden");
+    $("#auth-subtitle").textContent = "Sign in with your authorized GitHub account to continue.";
+  }
+
+  // Disable right-click and common view-source/inspect shortcuts
+  document.addEventListener("contextmenu", (e) => e.preventDefault());
+  document.addEventListener("keydown", (e) => {
+    const k = (e.key || "").toLowerCase();
+    if (
+      e.key === "F12" ||
+      (e.ctrlKey && e.shiftKey && (k === "i" || k === "j" || k === "c")) ||
+      (e.ctrlKey && (k === "u" || k === "s"))
+    ) {
+      e.preventDefault();
+    }
+  });
+
+  $("#unlock-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const errEl = $("#unlock-error");
+    errEl.classList.add("hidden");
+    const code = $("#unlock-code").value;
+    const btn = $("#unlock-submit");
+    btn.disabled = true;
+    try {
+      const r = await api("/api/admin/auth/unlock", { method: "POST", body: { code } });
+      if (!r.ok) {
+        errEl.textContent = r.data.message || "Access denied.";
+        errEl.classList.remove("hidden");
+        return;
+      }
+      $("#unlock-code").value = "";
+      boot();
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  function showApp() {
+    document.title = "ND WhatsApp Gateway | Naidu Digital";
+    $("#auth-screen").classList.add("hidden");
+    $("#app-shell").classList.remove("hidden");
+    const name = state.admin?.full_name || state.admin?.username || "Administrator";
+    $("#user-display-name").textContent = name;
+    $("#user-avatar").textContent = name.charAt(0).toUpperCase();
+    navigate(state.view || "dashboard");
+  }
+
+  $("#logout-btn").addEventListener("click", async () => {
+    await api("/api/admin/auth/logout", { method: "POST" });
+    state.admin = null;
+    toast("Signed out securely.", "info");
+    showAuth(false);
+  });
+
+  // ---- Navigation & Mobile Drawer ----
+  function closeSidebar() {
+    $("#sidebar").classList.remove("open");
+    $("#sidebar-backdrop").classList.remove("open");
+  }
+  $("#menu-toggle").addEventListener("click", () => {
+    $("#sidebar").classList.add("open");
+    $("#sidebar-backdrop").classList.add("open");
+  });
+  $("#sidebar-close").addEventListener("click", closeSidebar);
+  $("#sidebar-backdrop").addEventListener("click", closeSidebar);
+
+  $$(".nav-item").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      closeSidebar();
+      navigate(btn.dataset.view);
+    });
+  });
+
+  $("#topbar-refresh").addEventListener("click", () => navigate(state.view));
+
+  function stopWaPoll() {
+    if (state.waTimer) {
+      clearInterval(state.waTimer);
+      state.waTimer = null;
+    }
+  }
+
+  function startWaPoll() {
+    stopWaPoll();
+    state.waTimer = setInterval(async () => {
+      if (!state.admin || state.view !== "connection") return;
+      const r = await api("/api/admin/whatsapp/status");
+      if (r.ok) {
+        updateWaIndicators(r.data.whatsapp);
+        renderConnectionPanels(r.data.whatsapp);
+      }
+    }, 2500);
+  }
+
+  async function navigate(view) {
+    state.view = VIEW_META[view] ? view : "dashboard";
+    stopWaPoll();
+    $$(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.view === state.view));
+    const meta = VIEW_META[state.view];
+    $("#page-title").textContent = meta.title;
+    $("#page-subtitle").textContent = meta.subtitle;
+    const content = $("#content");
+    content.innerHTML = `<div class="card"><span class="muted">Loading ${esc(meta.title)}...</span></div>`;
+
+    try {
+      if (state.view === "dashboard") await renderDashboard();
+      else if (state.view === "connection") { await renderConnection(); startWaPoll(); }
+      else if (state.view === "keys") await renderKeys();
+      else if (state.view === "applications") await renderApplications();
+      else if (state.view === "messages") await renderMessages();
+      else if (state.view === "bulk") await renderBulk();
+      else if (state.view === "formats") await renderFormats();
+      else if (state.view === "otp") await renderOtp();
+      else if (state.view === "history") await renderHistory();
+      else if (state.view === "docs") await renderDocs();
+      else if (state.view === "settings") await renderSettings();
+    } catch (err) {
+      content.innerHTML = `<div class="alert alert-danger">Failed to load view: ${esc(err.message)}</div>`;
+    }
+  }
+
+  // ---- 1. Dashboard ----
+  async function renderDashboard() {
+    const r = await api("/api/admin/dashboard");
+    if (!r.ok) return;
+    const { usage, whatsapp, recent_messages, recent_logs, base_url, uptime_seconds } = r.data;
+    state.baseUrl = base_url;
+    updateWaIndicators(whatsapp);
+
+    const series = usage.daily_series || [];
+    const maxVal = Math.max(1, ...series.map((d) => Number(d.total || 0)));
+    const barsHtml = series.length
+      ? series
+          .map((d) => {
+            const sentH = Math.round(((d.sent || 0) / maxVal) * 100);
+            const failH = Math.round(((d.failed || 0) / maxVal) * 100);
+            return `
+              <div class="chart-col" title="${esc(d.day)}: ${d.sent} sent, ${d.failed} failed">
+                <div class="chart-stack">
+                  ${d.failed > 0 ? `<div class="bar-failed" style="height:${Math.max(6, failH)}%"></div>` : ""}
+                  ${d.sent > 0 ? `<div class="bar-sent" style="height:${Math.max(6, sentH)}%"></div>` : ""}
+                </div>
+                <span class="chart-label">${esc((d.day || "").slice(5))}</span>
+              </div>`;
+          })
+          .join("")
+      : `<div class="muted small" style="margin:auto;">No message activity yet. Sent and failed counts appear here once messages are dispatched.</div>`;
+
+    const msgRows = (recent_messages || []).length
+      ? recent_messages
+          .map(
+            (m) => `
+          <tr>
+            <td class="mono">${esc(m.recipient)}</td>
+            <td><span class="pill ${m.kind === "otp" ? "pill-gold" : "pill-info"}">${esc(m.kind)}</span></td>
+            <td><span class="pill ${m.status === "sent" ? "pill-ok" : "pill-err"}">${esc(m.status)}</span></td>
+            <td>${esc(m.app_name || "Admin Console")}</td>
+            <td class="small muted">${fmtDate(m.created_at)}</td>
+          </tr>`
+          )
+          .join("")
+      : `<tr><td colspan="5" class="muted">No messages recorded yet.</td></tr>`;
+
+    $("#content").innerHTML = `
+      <div class="stack-lg">
+        <div class="alert alert-warn">
+          <strong>Authorized Prototype Notice:</strong> This dashboard operates <strong>without Meta Cloud API credentials</strong>.
+          Real WhatsApp messaging uses an unofficial QR-authenticated WhatsApp Web browser session for authorized testing only.
+        </div>
+
+        <div class="grid-4">
+          <div class="stat-card">
+            <div class="stat-label">Messages Sent</div>
+            <div class="stat-value">${usage.messages_sent || 0}</div>
+            <div class="stat-meta">${usage.messages_today || 0} attempted today • ${usage.messages_failed || 0} failed</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">API Requests</div>
+            <div class="stat-value">${usage.total_requests || 0}</div>
+            <div class="stat-meta">${usage.requests_today || 0} today across /api/v1/*</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">Active API Keys</div>
+            <div class="stat-value">${usage.active_api_keys || 0}</div>
+            <div class="stat-meta">${usage.total_applications || 0} registered applications</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">OTPs Verified</div>
+            <div class="stat-value">${usage.otps_verified || 0}</div>
+            <div class="stat-meta">${usage.total_otps || 0} total OTP records</div>
+          </div>
+        </div>
+
+        <div class="grid-sidebar">
+          <div class="card card-navy stack-md">
+            <div class="card-header" style="margin-bottom:0;">
+              <div>
+                <div class="card-title">WhatsApp Session Health</div>
+                <div class="muted small">Real browser session state (never simulated)</div>
+              </div>
+              <span class="pill ${waPillClass(whatsapp.connection_status)}">${esc(whatsapp.connection_status)}</span>
+            </div>
+            <div class="grid-2" style="gap:12px;">
+              <div>
+                <div class="small muted">Session Status</div>
+                <div style="font-weight:600; text-transform:capitalize;">${esc(whatsapp.session_status)}</div>
+              </div>
+              <div>
+                <div class="small muted">Reconnection</div>
+                <div style="font-weight:600; text-transform:capitalize;">${esc(whatsapp.reconnection_status)}</div>
+              </div>
+              <div>
+                <div class="small muted">Browser Engine</div>
+                <div style="font-weight:600;">${esc(whatsapp.browser_channel || (whatsapp.browser_engine_ready ? "Available (Idle)" : "Not Ready"))}</div>
+              </div>
+              <div>
+                <div class="small muted">Gateway Uptime</div>
+                <div style="font-weight:600;">${fmtUptime(uptime_seconds)}</div>
+              </div>
+            </div>
+            <div class="row">
+              <button class="btn btn-gold btn-sm" id="dash-go-conn">Manage QR Connection</button>
+              <button class="btn btn-outline-light btn-sm" id="dash-go-keys">Generate API Key</button>
+              <button class="btn btn-outline-light btn-sm" id="dash-go-docs">API Docs &amp; Tester</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div class="card-title">7-Day Message Volume</div>
+              <span class="pill pill-gold">Gold = Sent • Red = Failed</span>
+            </div>
+            <div class="chart-bars">${barsHtml}</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div class="card-title">Recent Messages</div>
+            <button class="btn btn-cream btn-sm" id="dash-go-history">View Full History</button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>Recipient</th><th>Type</th><th>Status</th><th>Application</th><th>Timestamp</th></tr>
+              </thead>
+              <tbody>${msgRows}</tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card card-cream row-between">
+          <div>
+            <div class="small muted" style="font-weight:600; text-transform:uppercase;">API Base URL</div>
+            <div class="mono" style="font-weight:600; color:var(--navy-900); word-break:break-all;">${esc(base_url)}</div>
+          </div>
+          <button class="btn btn-navy btn-sm" id="dash-copy-base">Copy Base URL</button>
+        </div>
+      </div>
+    `;
+
+    $("#dash-go-conn").onclick = () => navigate("connection");
+    $("#dash-go-keys").onclick = () => navigate("keys");
+    $("#dash-go-docs").onclick = () => navigate("docs");
+    $("#dash-go-history").onclick = () => navigate("history");
+    $("#dash-copy-base").onclick = () => copyText(base_url, "API Base URL copied");
+  }
+
+  // ---- 2. WhatsApp Connection ----
+  async function renderConnection() {
+    const r = await api("/api/admin/whatsapp/status");
+    if (!r.ok) return;
+    const wa = r.data.whatsapp;
+    updateWaIndicators(wa);
+
+    $("#content").innerHTML = `
+      <div class="stack-lg">
+        <div class="alert alert-warn">
+          <strong>Unofficial Functionality &amp; Limitations:</strong> ${esc(wa.unofficial_notice)}
+          No fake QR codes or mock connections are ever generated here.
+        </div>
+
+        <div class="grid-sidebar">
+          <div class="card stack-md">
+            <div class="card-header" style="margin-bottom:0;">
+              <div class="card-title">QR Authentication</div>
+              <span id="conn-pill" class="pill ${waPillClass(wa.connection_status)}">${esc(wa.connection_status)}</span>
+            </div>
+
+            <div id="conn-qr-stage" class="qr-stage"></div>
+
+            <div class="row">
+              <button id="btn-wa-connect" class="btn btn-gold">Connect WhatsApp</button>
+              <button id="btn-wa-heal" class="btn btn-navy">Auto-Solve / Heal</button>
+              <button id="btn-wa-preview" class="btn btn-cream">Preview Live WhatsApp</button>
+              <a href="https://web.whatsapp.com" target="_blank" rel="noopener" class="btn btn-outline">Open Official WhatsApp Web</a>
+              <button id="btn-wa-disconnect" class="btn btn-danger">Disconnect</button>
+              <button id="btn-wa-reset" class="btn btn-outline">Disconnect &amp; Clear Session</button>
+            </div>
+
+            <div class="card card-cream stack-sm" style="margin-top:6px;">
+              <div class="card-title" style="font-size:14px;">Link with Phone Number (8-Character Pairing Code)</div>
+              <div class="small muted">Prefer phone number login instead of QR scan? Enter your WhatsApp number with country code to get the real pairing code from web.whatsapp.com.</div>
+              <form id="pairing-form" class="row" style="align-items:flex-end;">
+                <div class="field" style="flex:1; min-width:200px;">
+                  <label for="pair-phone">WhatsApp Number</label>
+                  <input id="pair-phone" type="text" placeholder="+919876543210" required />
+                </div>
+                <button type="submit" id="btn-pair-submit" class="btn btn-gold">Get Pairing Code</button>
+              </form>
+              <div id="pair-result" class="hidden"></div>
+            </div>
+            <div id="conn-error" class="alert alert-danger hidden"></div>
+          </div>
+
+          <div class="stack-md">
+            <div class="card stack-sm">
+              <div class="card-title">Live Session Telemetry</div>
+              <div class="grid-2" style="gap:10px; margin-top:6px;">
+                <div><div class="small muted">Connection Status</div><div id="conn-stat-connection" style="font-weight:700; text-transform:capitalize;">—</div></div>
+                <div><div class="small muted">Session Status</div><div id="conn-stat-session" style="font-weight:700; text-transform:capitalize;">—</div></div>
+                <div><div class="small muted">Reconnection Status</div><div id="conn-stat-reconnect" style="font-weight:700; text-transform:capitalize;">—</div></div>
+                <div><div class="small muted">Browser Engine</div><div id="conn-stat-browser" style="font-weight:700;">—</div></div>
+                <div><div class="small muted">Connected At</div><div id="conn-stat-connected-at" class="small">—</div></div>
+                <div><div class="small muted">Last Checked</div><div id="conn-stat-checked" class="small">—</div></div>
+              </div>
+              <div id="conn-browsers-list" class="small muted" style="padding-top:8px; border-top:1px solid var(--border);"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-title" style="margin-bottom:10px;">Session Event Log</div>
+              <div id="conn-events" class="event-feed"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+
+    $("#btn-wa-connect").onclick = async () => {
+      const btn = $("#btn-wa-connect");
+      btn.disabled = true;
+      btn.textContent = "Launching...";
+      const res = await api("/api/admin/whatsapp/connect", { method: "POST" });
+      btn.disabled = false;
+      btn.textContent = "Connect WhatsApp";
+      if (res.ok) {
+        updateWaIndicators(res.data.whatsapp);
+        renderConnectionPanels(res.data.whatsapp);
+        toast("Real WhatsApp Web session launch requested.", "info");
+      } else {
+        toast(res.data.message || "Failed to launch session.", "err");
+      }
+    };
+
+    $("#btn-wa-disconnect").onclick = async () => {
+      const res = await api("/api/admin/whatsapp/disconnect", { method: "POST", body: { clear_session: false } });
+      if (res.ok) {
+        updateWaIndicators(res.data.whatsapp);
+        renderConnectionPanels(res.data.whatsapp);
+        toast("WhatsApp session disconnected.", "ok");
+      }
+    };
+
+    $("#btn-wa-heal").onclick = async () => {
+      const btn = $("#btn-wa-heal");
+      btn.disabled = true;
+      btn.textContent = "Healing...";
+      const res = await api("/api/admin/whatsapp/heal", { method: "POST" });
+      btn.disabled = false;
+      btn.textContent = "Auto-Solve / Heal";
+      if (res.ok) {
+        updateWaIndicators(res.data.whatsapp);
+        renderConnectionPanels(res.data.whatsapp);
+        toast("Auto-Solver refreshed & healed the session.", "ok");
+      } else {
+        toast(res.data.message || "Auto-Solver encountered an issue.", "err");
+      }
+    };
+
+    $("#btn-wa-preview").onclick = () => {
+      const ts = Date.now();
+      openModal({
+        title: "Live WhatsApp Web Preview (Full View)",
+        wide: true,
+        bodyHtml: `
+          <div class="stack-sm">
+            <div class="row-between">
+              <span class="small muted">Real-time view of your active WhatsApp Web session. Auto-refreshes every 3 seconds while open.</span>
+              <span class="pill pill-ok">Live</span>
+            </div>
+            <img id="live-wa-img" src="/api/admin/whatsapp/preview?t=${ts}" alt="Live WhatsApp Web Preview" style="width:100%; max-height:74vh; object-fit:contain; border-radius:10px; border:1px solid var(--border); background:#f3efe6;" />
+          </div>
+        `,
+        footerHtml: `
+          <button class="btn btn-gold" id="m-wa-refresh">Refresh Now</button>
+          <a href="https://web.whatsapp.com" target="_blank" rel="noopener" class="btn btn-navy">Open Official WhatsApp Web</a>
+          <button class="btn btn-outline" id="m-wa-close">Close</button>
+        `,
+        onMount: () => {
+          const timer = setInterval(() => {
+            const img = $("#live-wa-img");
+            if (!img || $("#modal-root").classList.contains("hidden")) {
+              clearInterval(timer);
+              return;
+            }
+            img.src = `/api/admin/whatsapp/preview?t=${Date.now()}`;
+          }, 3000);
+          $("#m-wa-close").onclick = () => { clearInterval(timer); closeModal(); };
+          $("#m-wa-refresh").onclick = () => {
+            $("#live-wa-img").src = `/api/admin/whatsapp/preview?t=${Date.now()}`;
+          };
+        },
+      });
+    };
+
+    $("#pairing-form").onsubmit = async (e) => {
+      e.preventDefault();
+      const btn = $("#btn-pair-submit");
+      const out = $("#pair-result");
+      btn.disabled = true;
+      btn.textContent = "Requesting...";
+      out.className = "hidden";
+      const res = await api("/api/admin/whatsapp/pairing-code", {
+        method: "POST",
+        body: { phone: $("#pair-phone").value.trim() },
+      });
+      btn.disabled = false;
+      btn.textContent = "Get Pairing Code";
+      if (res.ok && res.data.pairing_code) {
+        out.className = "alert alert-success";
+        out.innerHTML = `<strong>Pairing Code:</strong> <span class="mono" style="font-size:20px; font-weight:800; letter-spacing:2px;">${esc(res.data.pairing_code)}</span><div class="small" style="margin-top:4px;">On your phone: WhatsApp &rarr; Linked Devices &rarr; Link a Device &rarr; Link with phone number instead &rarr; Enter this code.</div>`;
+        toast("Pairing code generated!", "ok");
+      } else {
+        out.className = "alert alert-danger";
+        out.textContent = res.data.message || "Could not get pairing code. Ensure QR screen is loaded first.";
+      }
+    };
+
+    $("#btn-wa-reset").onclick = () => {
+      openModal({
+        title: "Clear Persisted Session?",
+        bodyHtml: `<p class="muted">This disconnects the browser and deletes local WhatsApp Web login data. You will need to scan a fresh QR code next time.</p>`,
+        footerHtml: `
+          <button class="btn btn-outline" id="m-cancel">Cancel</button>
+          <button class="btn btn-danger" id="m-confirm">Disconnect &amp; Clear</button>
+        `,
+        onMount: () => {
+          $("#m-cancel").onclick = closeModal;
+          $("#m-confirm").onclick = async () => {
+            closeModal();
+            const res = await api("/api/admin/whatsapp/disconnect", { method: "POST", body: { clear_session: true } });
+            if (res.ok) {
+              updateWaIndicators(res.data.whatsapp);
+              renderConnectionPanels(res.data.whatsapp);
+              toast("Session disconnected and cleared.", "ok");
+            }
+          };
+        },
+      });
+    };
+
+    renderConnectionPanels(wa);
+  }
+
+  function renderConnectionPanels(wa) {
+    if (!$("#conn-qr-stage")) return;
+    const st = wa.connection_status || "disconnected";
+    $("#conn-pill").className = "pill " + waPillClass(st);
+    $("#conn-pill").textContent = st;
+    $("#conn-stat-connection").textContent = st;
+    $("#conn-stat-session").textContent = wa.session_status || "inactive";
+    $("#conn-stat-reconnect").textContent = wa.reconnection_status || "idle";
+    $("#conn-stat-browser").textContent = wa.browser_channel || (wa.browser_engine_ready ? "Detected (Idle)" : "Not Found");
+    $("#conn-stat-connected-at").textContent = fmtDate(wa.connected_at);
+    $("#conn-stat-checked").textContent = fmtDate(wa.last_checked_at);
+
+    const browsers = (wa.available_browsers || []).map((b) => b.channel).join(", ");
+    $("#conn-browsers-list").textContent = wa.browser_engine_ready
+      ? `Playwright ready • Detected browsers: ${browsers}`
+      : "Playwright or Chrome/Edge not detected on this host.";
+
+    const errEl = $("#conn-error");
+    if (wa.last_error) {
+      errEl.textContent = wa.last_error;
+      errEl.classList.remove("hidden");
+    } else {
+      errEl.classList.add("hidden");
+    }
+
+    const stage = $("#conn-qr-stage");
+    if (st === "connected") {
+      stage.innerHTML = `
+        <div style="font-size:42px; color:var(--ok);">&#10003;</div>
+        <div style="font-weight:700; font-size:16px; color:var(--navy-900);">WhatsApp Web Authenticated &amp; Connected</div>
+        <div class="muted small">Messages and OTPs can now be dispatched through your live linked session.</div>
+      `;
+    } else if (st === "qr_ready" && wa.qr_data_url) {
+      stage.innerHTML = `
+        <div class="qr-frame"><img src="${wa.qr_data_url}" alt="Live WhatsApp Web QR Code" /></div>
+        <div style="font-weight:600; color:var(--navy-900);">Scan with WhatsApp on your phone</div>
+        <div class="muted small">Open WhatsApp &rarr; Linked Devices &rarr; Link a Device • Updated ${fmtDate(wa.qr_updated_at)}</div>
+      `;
+    } else if (st === "pairing_ready" && wa.pairing_code) {
+      stage.innerHTML = `
+        <div class="pill pill-ok">PAIRING CODE READY</div>
+        <div class="mono" style="font-size:28px; font-weight:800; letter-spacing:3px; color:var(--navy-900); margin:10px 0;">${esc(wa.pairing_code)}</div>
+        <div class="muted small">On your phone: WhatsApp &rarr; Linked Devices &rarr; Link with phone number instead &rarr; Enter this code for ${esc(wa.pairing_phone || "")}.</div>
+      `;
+    } else if (st === "session_expired") {
+      stage.innerHTML = `
+        <div class="pill pill-warn">QR / SESSION EXPIRED</div>
+        <div style="font-weight:600; color:var(--navy-900);">QR code expired on WhatsApp Web</div>
+        <div class="muted small">Click <strong>Auto-Solve / Heal</strong> or <strong>Connect WhatsApp</strong> to load a fresh QR code.</div>
+      `;
+    } else if (st === "error") {
+      stage.innerHTML = `
+        <div class="pill pill-danger">CONNECTION ERROR</div>
+        <div style="font-weight:600; color:var(--navy-900);">Could not connect WhatsApp Web</div>
+        <div class="muted small">${esc(wa.last_error || "Check browser installation and click Connect WhatsApp to retry.")}</div>
+      `;
+    } else if (st === "launching" || st === "reconnecting" || st === "authenticating") {
+      stage.innerHTML = `
+        <div class="pill pill-warn">${esc(st.toUpperCase())}</div>
+        <div style="font-weight:600; color:var(--navy-900);">Waiting for live WhatsApp Web browser state...</div>
+        <div class="muted small">Launching headless browser to fetch the authentic QR code from web.whatsapp.com. This typically takes 8–20 seconds.</div>
+      `;
+    } else {
+      stage.innerHTML = `
+        <div class="pill pill-neutral">NO ACTIVE SESSION</div>
+        <div style="font-weight:600; color:var(--navy-900);">WhatsApp is currently disconnected</div>
+        <div class="muted small">Click <strong>Connect WhatsApp</strong> to launch a real browser session and retrieve an authentic QR code.</div>
+      `;
+    }
+
+    const evEl = $("#conn-events");
+    const events = wa.events || [];
+    evEl.innerHTML = events.length
+      ? events
+          .map(
+            (ev) => `
+          <div class="event-item ${esc(ev.level)}">
+            <div class="small muted">${fmtDate(ev.ts)}</div>
+            <div>${esc(ev.message)}</div>
+          </div>`
+          )
+          .join("")
+      : `<div class="muted small">No events yet.</div>`;
+
+    $("#btn-wa-connect").disabled = st === "connected" || st === "launching";
+    $("#btn-wa-disconnect").disabled = st === "disconnected";
+  }
+
+  // ---- 3. API Key Management ----
+  async function renderKeys() {
+    const [appsRes, keysRes] = await Promise.all([api("/api/admin/applications"), api("/api/admin/keys")]);
+    state.apps = appsRes.data.applications || [];
+    state.keys = keysRes.data.keys || [];
+    state.baseUrl = keysRes.data.base_url || state.baseUrl;
+
+    const appOpts = state.apps.map((a) => `<option value="${esc(a.id)}">${esc(a.name)}</option>`).join("");
+    const rows = state.keys.length
+      ? state.keys
+          .map(
+            (k) => `
+          <tr>
+            <td><strong>${esc(k.name)}</strong></td>
+            <td>${esc(k.app_name)}</td>
+            <td class="mono">${esc(k.key_prefix)}••••••••${esc(k.key_last4)}</td>
+            <td>${k.request_count || 0}</td>
+            <td class="small muted">${fmtDate(k.last_used_at)}</td>
+            <td><span class="pill ${k.is_active ? "pill-ok" : "pill-err"}">${k.is_active ? "Active" : "Revoked"}</span></td>
+            <td>
+              <div class="row" style="gap:6px;">
+                <button class="btn btn-cream btn-sm" data-edit-key="${esc(k.id)}" data-key-name="${esc(k.name)}">Edit</button>
+                ${k.is_active
+                  ? `<button class="btn btn-outline btn-sm" data-revoke="${esc(k.id)}">Close</button>`
+                  : `<button class="btn btn-gold btn-sm" data-reactivate="${esc(k.id)}">Re-open</button>`}
+                <button class="btn btn-danger btn-sm" data-del-key="${esc(k.id)}">Delete</button>
+              </div>
+            </td>
+          </tr>`
+          )
+          .join("")
+      : `<tr><td colspan="7" class="muted">No API keys created yet. Generate an independent key for your project above.</td></tr>`;
+
+    $("#content").innerHTML = `
+      <div class="stack-lg">
+        <div class="card card-cream">
+          <div class="card-header">
+            <div>
+              <div class="card-title">Create New API Key</div>
+              <div class="small muted">Keys are hashed with SHA-256 at rest and shown only once upon creation.</div>
+            </div>
+            <span class="pill pill-gold">Prefix: ndwhatsapp_</span>
+          </div>
+          <form id="create-key-form" class="grid-3" style="align-items:end;">
+            <div class="field">
+              <label for="key-app">Application / Project</label>
+              <select id="key-app" required>${appOpts || `<option value="">Create an application first</option>`}</select>
+            </div>
+            <div class="field">
+              <label for="key-name">Key Label</label>
+              <input id="key-name" type="text" placeholder="e.g. Production Backend Key" required />
+            </div>
+            <div>
+              <button type="submit" class="btn btn-gold btn-block" ${!state.apps.length ? "disabled" : ""}>Generate API Key</button>
+            </div>
+          </form>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div class="card-title">Issued API Keys</div>
+            <span class="small muted">API Base URL: <span class="mono">${esc(state.baseUrl)}</span></span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>Label</th><th>Project</th><th>Masked Key</th><th>Requests</th><th>Last Used</th><th>Status</th><th>Actions</th></tr>
+              </thead>
+              <tbody>${rows}</tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    `;
+
+    $("#create-key-form").onsubmit = async (e) => {
+      e.preventDefault();
+      const app_id = $("#key-app").value;
+      const name = $("#key-name").value.trim();
+      const r = await api("/api/admin/keys", { method: "POST", body: { app_id, name } });
+      if (!r.ok) {
+        toast(r.data.message || "Failed to generate key.", "err");
+        return;
+      }
+      const plain = r.data.plain_api_key;
+      const envSnippet = `ND_WHATSAPP_ENABLED=true\nND_WHATSAPP_API_BASE_URL=${r.data.base_url}\nND_WHATSAPP_API_KEY=${plain}`;
+      openModal({
+        title: "API Key Generated — Copy Now",
+        bodyHtml: `
+          <div class="stack-md">
+            <div class="alert alert-warn"><strong>Important:</strong> ${esc(r.data.warning)}</div>
+            <div class="field">
+              <label>Generated API Key</label>
+              <div class="row" style="flex-wrap:nowrap;">
+                <input type="text" readonly value="${esc(plain)}" class="mono" id="new-key-val" />
+                <button class="btn btn-gold btn-sm" id="copy-new-key">Copy</button>
+              </div>
+            </div>
+            <div class="field">
+              <label>External Application .env Snippet</label>
+              <div class="code-box">${esc(envSnippet)}</div>
+              <button class="btn btn-navy btn-sm" id="copy-env-snippet" style="align-self:flex-start;">Copy .env Snippet</button>
+            </div>
+          </div>
+        `,
+        footerHtml: `<button class="btn btn-cream" id="m-done">I Have Saved This Key</button>`,
+        onMount: () => {
+          $("#copy-new-key").onclick = () => copyText(plain, "API key copied!");
+          $("#copy-env-snippet").onclick = () => copyText(envSnippet, ".env snippet copied!");
+          $("#m-done").onclick = () => { closeModal(); renderKeys(); };
+        },
+      });
+    };
+
+    $$("[data-revoke]").forEach((btn) => {
+      btn.onclick = async () => {
+        const r = await api(`/api/admin/keys/${btn.dataset.revoke}/revoke`, { method: "POST" });
+        if (r.ok) { toast("API key closed/revoked.", "ok"); renderKeys(); }
+      };
+    });
+    $$("[data-reactivate]").forEach((btn) => {
+      btn.onclick = async () => {
+        const r = await api(`/api/admin/keys/${btn.dataset.reactivate}/reactivate`, { method: "POST" });
+        if (r.ok) { toast("API key re-opened and active.", "ok"); renderKeys(); }
+      };
+    });
+    $$("[data-edit-key]").forEach((btn) => {
+      btn.onclick = () => {
+        const kid = btn.dataset.editKey;
+        const curName = btn.dataset.keyName || "";
+        openModal({
+          title: "Edit API Key Label",
+          bodyHtml: `<div class="field"><label>Key Label</label><input id="ek-name" value="${esc(curName)}" required /></div>`,
+          footerHtml: `<button class="btn btn-outline" id="ek-cancel">Cancel</button><button class="btn btn-gold" id="ek-save">Save Changes</button>`,
+          onMount: () => {
+            $("#ek-cancel").onclick = closeModal;
+            $("#ek-save").onclick = async () => {
+              const res = await api(`/api/admin/keys/${kid}`, { method: "PUT", body: { name: $("#ek-name").value.trim() } });
+              if (res.ok) { closeModal(); toast("API key updated.", "ok"); renderKeys(); }
+              else toast(res.data.message || "Update failed.", "err");
+            };
+          },
+        });
+      };
+    });
+    $$("[data-del-key]").forEach((btn) => {
+      btn.onclick = async () => {
+        const r = await api(`/api/admin/keys/${btn.dataset.delKey}`, { method: "DELETE" });
+        if (r.ok) { toast("API key deleted.", "ok"); renderKeys(); }
+      };
+    });
+  }
+
+  // ---- 4. Applications ----
+  async function renderApplications() {
+    const r = await api("/api/admin/applications");
+    state.apps = r.data.applications || [];
+    state.baseUrl = r.data.base_url || state.baseUrl;
+
+    const cards = state.apps.length
+      ? state.apps
+          .map((a) => {
+            const snippet = `ND_WHATSAPP_ENABLED=true\nND_WHATSAPP_API_BASE_URL=${state.baseUrl}\nND_WHATSAPP_API_KEY=PASTE_YOUR_GENERATED_KEY`;
+            return `
+          <div class="card stack-sm">
+            <div class="row-between">
+              <div>
+                <div class="card-title">${esc(a.name)}</div>
+                <div class="small muted">${esc(a.environment)} • ID: <span class="mono">${esc(a.id)}</span></div>
+              </div>
+              <span class="pill ${a.is_active ? "pill-ok" : "pill-err"}">${a.is_active ? "Active" : "Disabled"}</span>
+            </div>
+            <p class="small muted">${esc(a.description || "No description provided.")}</p>
+            <div class="grid-3" style="gap:8px; padding:10px 0; border-top:1px solid var(--border); border-bottom:1px solid var(--border);">
+              <div><div class="small muted">Active Keys</div><strong>${a.active_keys || 0}</strong></div>
+              <div><div class="small muted">Today / Limit</div><strong>${a.messages_today || 0} / ${a.daily_limit}</strong></div>
+              <div><div class="small muted">Rate / Min</div><strong>${a.rate_limit_per_min}</strong></div>
+            </div>
+            <div class="row">
+              <button class="btn btn-gold btn-sm" data-env="${esc(a.id)}">.env Config</button>
+              <button class="btn btn-navy btn-sm" data-edit-app="${esc(a.id)}">Edit</button>
+              <button class="btn btn-cream btn-sm" data-toggle-app="${esc(a.id)}" data-active="${a.is_active ? 1 : 0}">${a.is_active ? "Close / Disable" : "Re-open"}</button>
+              <button class="btn btn-outline btn-sm" data-del-app="${esc(a.id)}">Delete</button>
+            </div>
+            <pre class="hidden" id="snip-${esc(a.id)}">${esc(snippet)}</pre>
+          </div>`;
+          })
+          .join("")
+      : `<div class="card muted">No applications yet. Create your first project above.</div>`;
+
+    $("#content").innerHTML = `
+      <div class="stack-lg">
+        <div class="card card-cream row-between">
+          <div>
+            <div class="card-title">Connected Applications &amp; Projects</div>
+            <div class="small muted">Each application has independent API keys, rate limits, and daily quotas.</div>
+          </div>
+          <button id="btn-new-app" class="btn btn-gold">+ Register Application</button>
+        </div>
+        <div class="grid-2">${cards}</div>
+      </div>
+    `;
+
+    $("#btn-new-app").onclick = () => {
+      openModal({
+        title: "Register New Application",
+        bodyHtml: `
+          <form id="new-app-form" class="stack-md">
+            <div class="field"><label>Application Name</label><input id="app-name" required placeholder="e.g. Naidu Billing CRM" /></div>
+            <div class="field"><label>Description</label><input id="app-desc" placeholder="Backend service using WhatsApp OTP & alerts" /></div>
+            <div class="grid-2">
+              <div class="field"><label>Environment</label>
+                <select id="app-env"><option value="production">Production</option><option value="staging">Staging</option><option value="testing">Testing</option></select>
+              </div>
+              <div class="field"><label>Daily Message Limit</label><input id="app-daily" type="number" min="1" value="1000" required /></div>
+            </div>
+            <div class="field"><label>Rate Limit (requests / min)</label><input id="app-rate" type="number" min="1" value="60" required /></div>
+          </form>
+        `,
+        footerHtml: `<button class="btn btn-outline" id="m-cancel">Cancel</button><button class="btn btn-gold" id="m-save">Create Application</button>`,
+        onMount: () => {
+          $("#m-cancel").onclick = closeModal;
+          $("#m-save").onclick = async () => {
+            const payload = {
+              name: $("#app-name").value.trim(),
+              description: $("#app-desc").value.trim(),
+              environment: $("#app-env").value,
+              daily_limit: Number($("#app-daily").value || 1000),
+              rate_limit_per_min: Number($("#app-rate").value || 60),
+            };
+            const res = await api("/api/admin/applications", { method: "POST", body: payload });
+            if (!res.ok) { toast(res.data.message || "Could not create app.", "err"); return; }
+            closeModal();
+            toast("Application registered.", "ok");
+            renderApplications();
+          };
+        },
+      });
+    };
+
+    $$("[data-env]").forEach((btn) => {
+      btn.onclick = () => {
+        const text = $(`#snip-${btn.dataset.env}`).textContent;
+        openModal({
+          title: "Backend Integration (.env)",
+          bodyHtml: `
+            <div class="stack-sm">
+              <p class="small muted">Add these variables to your application's secure backend environment. Never expose your API key in frontend JavaScript.</p>
+              <div class="code-box">${esc(text)}</div>
+            </div>
+          `,
+          footerHtml: `<button class="btn btn-gold" id="m-copy-snip">Copy .env Block</button><button class="btn btn-outline" id="m-close-snip">Close</button>`,
+          onMount: () => {
+            $("#m-copy-snip").onclick = () => copyText(text, ".env snippet copied!");
+            $("#m-close-snip").onclick = closeModal;
+          },
+        });
+      };
+    });
+
+    $$("[data-edit-app]").forEach((btn) => {
+      btn.onclick = () => {
+        const a = state.apps.find((x) => x.id === btn.dataset.editApp);
+        if (!a) return;
+        openModal({
+          title: `Edit Application: ${a.name}`,
+          bodyHtml: `
+            <div class="stack-md">
+              <div class="field"><label>Application Name</label><input id="ea-name" value="${esc(a.name)}" required /></div>
+              <div class="field"><label>Description</label><input id="ea-desc" value="${esc(a.description || "")}" /></div>
+              <div class="grid-2">
+                <div class="field"><label>Environment</label>
+                  <select id="ea-env">
+                    <option value="production" ${a.environment === "production" ? "selected" : ""}>Production</option>
+                    <option value="staging" ${a.environment === "staging" ? "selected" : ""}>Staging</option>
+                    <option value="testing" ${a.environment === "testing" ? "selected" : ""}>Testing</option>
+                  </select>
+                </div>
+                <div class="field"><label>Daily Message Limit</label><input id="ea-daily" type="number" min="1" value="${esc(a.daily_limit)}" required /></div>
+              </div>
+              <div class="field"><label>Rate Limit (requests / min)</label><input id="ea-rate" type="number" min="1" value="${esc(a.rate_limit_per_min)}" required /></div>
+            </div>
+          `,
+          footerHtml: `<button class="btn btn-outline" id="ea-cancel">Cancel</button><button class="btn btn-gold" id="ea-save">Save Changes</button>`,
+          onMount: () => {
+            $("#ea-cancel").onclick = closeModal;
+            $("#ea-save").onclick = async () => {
+              const res = await api(`/api/admin/applications/${a.id}`, {
+                method: "PUT",
+                body: {
+                  name: $("#ea-name").value.trim(),
+                  description: $("#ea-desc").value.trim(),
+                  environment: $("#ea-env").value,
+                  daily_limit: Number($("#ea-daily").value || 1000),
+                  rate_limit_per_min: Number($("#ea-rate").value || 60),
+                },
+              });
+              if (!res.ok) { toast(res.data.message || "Update failed.", "err"); return; }
+              closeModal();
+              toast("Application updated.", "ok");
+              renderApplications();
+            };
+          },
+        });
+      };
+    });
+
+    $$("[data-toggle-app]").forEach((btn) => {
+      btn.onclick = async () => {
+        const nextActive = btn.dataset.active !== "1";
+        const res = await api(`/api/admin/applications/${btn.dataset.toggleApp}`, { method: "PUT", body: { is_active: nextActive } });
+        if (res.ok) { toast(`Application ${nextActive ? "enabled" : "disabled"}.`, "ok"); renderApplications(); }
+      };
+    });
+
+    $$("[data-del-app]").forEach((btn) => {
+      btn.onclick = async () => {
+        const res = await api(`/api/admin/applications/${btn.dataset.delApp}`, { method: "DELETE" });
+        if (res.ok) { toast("Application removed.", "ok"); renderApplications(); }
+      };
+    });
+  }
+
+  // ---- 5. Message Management ----
+  async function renderMessages() {
+    const [appsRes, waRes] = await Promise.all([api("/api/admin/applications"), api("/api/admin/whatsapp/status")]);
+    const apps = appsRes.data.applications || [];
+    const wa = waRes.data.whatsapp;
+    updateWaIndicators(wa);
+    const appOpts = apps.map((a) => `<option value="${esc(a.id)}">${esc(a.name)}</option>`).join("");
+
+    $("#content").innerHTML = `
+      <div class="stack-lg">
+        ${wa.connection_status !== "connected" ? `<div class="alert alert-danger"><strong>WhatsApp Disconnected:</strong> Sending will honestly return HTTP 503 until you connect a real WhatsApp Web QR session.</div>` : ""}
+
+        <div class="grid-sidebar">
+          <div class="card">
+            <div class="card-title" style="margin-bottom:14px;">Send WhatsApp Message</div>
+            <form id="send-msg-form" class="stack-md">
+              <div class="grid-2">
+                <div class="field">
+                  <label for="msg-to">Recipient (International Format)</label>
+                  <input id="msg-to" type="text" required placeholder="+919876543210" />
+                </div>
+                <div class="field">
+                  <label for="msg-app">Attribute to Application</label>
+                  <select id="msg-app"><option value="">Admin Console</option>${appOpts}</select>
+                </div>
+              </div>
+              <div class="field">
+                <label for="msg-ref">Reference ID (Optional)</label>
+                <input id="msg-ref" type="text" placeholder="e.g. INV-1024" />
+              </div>
+              <div class="field">
+                <label for="msg-body">Message Body</label>
+                <textarea id="msg-body" required placeholder="Type your message..."></textarea>
+              </div>
+              <div id="send-msg-result" class="hidden"></div>
+              <button type="submit" id="send-msg-btn" class="btn btn-gold">Send Real Message</button>
+            </form>
+          </div>
+
+          <div class="card card-cream stack-sm">
+            <div class="card-title">Send PDF / File Attachment + Text</div>
+            <p class="small muted">Attach any PDF, invoice, image, Excel, or document file with an optional message caption.</p>
+            <form id="send-doc-form" class="stack-sm">
+              <div class="field">
+                <label for="doc-to">Recipient (International Format)</label>
+                <input id="doc-to" type="text" required placeholder="+919876543210" />
+              </div>
+              <div class="field">
+                <label for="doc-file">Attachment File (.pdf, .png, .jpg, .xlsx, .docx, .csv)</label>
+                <input id="doc-file" type="file" accept=".pdf,.png,.jpg,.jpeg,.xlsx,.csv,.txt,.docx" required />
+                <div id="doc-file-preview" class="hidden" style="margin-top:8px; padding:10px; border:1px solid var(--border); border-radius:8px; background:#fff;"></div>
+              </div>
+              <div class="field">
+                <label for="doc-caption">Caption / Text Message</label>
+                <textarea id="doc-caption" style="min-height:70px;" placeholder="Message sent along with your PDF / attachment..."></textarea>
+              </div>
+              <div id="send-doc-result" class="hidden"></div>
+              <button type="submit" id="send-doc-btn" class="btn btn-navy">Send Attachment + Text</button>
+            </form>
+          </div>
+        </div>
+
+        <div class="card card-cream stack-sm">
+          <div class="card-title">Quick Message Templates</div>
+          <div class="row">
+            <button type="button" class="btn btn-outline btn-sm" data-tpl="Hello from Naidu Digital! Your account update is ready.">Welcome / Account Update</button>
+            <button type="button" class="btn btn-outline btn-sm" data-tpl="Payment confirmation from Naidu Digital: we have received your payment. Thank you!">Payment Receipt</button>
+            <button type="button" class="btn btn-outline btn-sm" data-tpl="Reminder from Naidu Digital: your scheduled appointment is coming up soon.">Appointment Reminder</button>
+          </div>
+        </div>
+      </div>
+    `;
+
+    $$("[data-tpl]").forEach((b) => {
+      b.onclick = () => { $("#msg-body").value = b.dataset.tpl; };
+    });
+
+    const docFileInput = $("#doc-file");
+    const docPreview = $("#doc-file-preview");
+    docFileInput.onchange = () => {
+      const f = docFileInput.files && docFileInput.files[0];
+      if (!f) { docPreview.className = "hidden"; docPreview.innerHTML = ""; return; }
+      const kb = (f.size / 1024).toFixed(1);
+      const isImg = f.type && f.type.startsWith("image/");
+      docPreview.className = "stack-sm";
+      docPreview.innerHTML = `
+        <div class="row-between">
+          <span class="small"><strong>${esc(f.name)}</strong> (${kb} KB)</span>
+          <button type="button" id="doc-file-clear" class="btn btn-outline btn-sm">Remove</button>
+        </div>
+        ${isImg ? `<img id="doc-thumb" alt="Preview" style="max-height:140px; max-width:100%; border-radius:6px; object-fit:contain;" />` : ""}
+      `;
+      $("#doc-file-clear").onclick = () => {
+        docFileInput.value = "";
+        docPreview.className = "hidden";
+        docPreview.innerHTML = "";
+      };
+      if (isImg) {
+        const reader = new FileReader();
+        reader.onload = () => { const img = $("#doc-thumb"); if (img) img.src = String(reader.result || ""); };
+        reader.readAsDataURL(f);
+      }
+    };
+
+    $("#send-doc-form").onsubmit = async (e) => {
+      e.preventDefault();
+      const file = $("#doc-file").files[0];
+      const out = $("#send-doc-result");
+      const btn = $("#send-doc-btn");
+      if (!file) { toast("Please choose a file to attach.", "err"); return; }
+      btn.disabled = true;
+      btn.textContent = "Uploading & Sending...";
+      out.className = "hidden";
+      try {
+        const b64 = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result || ""));
+          reader.onerror = () => reject(new Error("Could not read file."));
+          reader.readAsDataURL(file);
+        });
+        const r = await api("/api/admin/documents/send", {
+          method: "POST",
+          body: {
+            to: $("#doc-to").value.trim(),
+            app_id: $("#msg-app").value,
+            filename: file.name,
+            file_base64: b64,
+            caption: $("#doc-caption").value.trim(),
+          },
+        });
+        if (r.ok && r.data.status === "sent") {
+          out.className = "alert alert-success";
+          out.textContent = `Attachment '${r.data.filename}' sent & verified in WhatsApp chat! (ID: ${r.data.message_id || ""})`;
+          toast("Attachment sent & verified!", "ok");
+        } else if (r.data && r.data.status === "sent_unconfirmed") {
+          out.className = "alert alert-warning";
+          out.textContent = `UNCERTAIN (HTTP ${r.status}): ${r.data.message || "Preview closed after Send, but outgoing message bubble was not confirmed. Check WhatsApp chat before retrying."}`;
+          toast("Send unconfirmed — check WhatsApp chat.", "err");
+        } else {
+          out.className = "alert alert-danger";
+          out.textContent = `HTTP ${r.status} (${r.data.error || r.data.error_code || "failed"}): ${r.data.message}`;
+          toast("Attachment NOT sent — see error.", "err");
+        }
+      } catch (err) {
+        out.className = "alert alert-danger";
+        out.textContent = String(err.message || err);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Send Attachment + Text";
+      }
+    };
+
+    $("#send-msg-form").onsubmit = async (e) => {
+      e.preventDefault();
+      const btn = $("#send-msg-btn");
+      const out = $("#send-msg-result");
+      btn.disabled = true;
+      btn.textContent = "Dispatching...";
+      out.className = "hidden";
+      const r = await api("/api/admin/messages/send", {
+        method: "POST",
+        body: {
+          to: $("#msg-to").value.trim(),
+          app_id: $("#msg-app").value,
+          reference_id: $("#msg-ref").value.trim(),
+          message: $("#msg-body").value.trim(),
+        },
+      });
+      btn.disabled = false;
+      btn.textContent = "Send Real Message";
+      if (r.ok) {
+        out.className = "alert alert-success";
+        out.textContent = `Message sent! ID: ${r.data.message.id}`;
+        toast("Real message submitted.", "ok");
+      } else {
+        out.className = "alert alert-danger";
+        out.textContent = `HTTP ${r.status} (${r.data.error}): ${r.data.message}`;
+        toast("Message not sent — see error details.", "err");
+      }
+    };
+  }
+
+  // ---- 5b. Bulk Excel Send (From | To [dual supported] | Content) ----
+  async function renderBulk() {
+    const [appsRes, waRes] = await Promise.all([api("/api/admin/applications"), api("/api/admin/whatsapp/status")]);
+    const apps = appsRes.data.applications || [];
+    const wa = waRes.data.whatsapp;
+    updateWaIndicators(wa);
+    const appOpts = apps.map((a) => `<option value="${esc(a.id)}">${esc(a.name)}</option>`).join("");
+    let parsedData = null;
+
+    $("#content").innerHTML = `
+      <div class="stack-lg">
+        <div class="alert alert-info">
+          <strong>Excel Format (3 Columns):</strong> Column 1 = <code>From</code> | Column 2 = <code>To</code> (supports <strong>dual/multiple numbers in the same cell</strong> separated by comma, semicolon, slash, or newline) | Column 3 = <code>Content</code>.
+          <strong>Messages only</strong> (no OTP or payment auto-links).
+        </div>
+
+        <div class="card card-cream stack-md">
+          <div class="row-between">
+            <div>
+              <div class="card-title">Upload Excel (.xlsx) or CSV File</div>
+              <div class="small muted">Download the sample template to test single and dual-number rows immediately.</div>
+            </div>
+            <a class="btn btn-gold btn-sm" href="/api/admin/bulk/template" download>Download Excel Template</a>
+          </div>
+          <div class="grid-3" style="align-items:end;">
+            <div class="field">
+              <label for="bulk-file">Select .xlsx or .csv File</label>
+              <input id="bulk-file" type="file" accept=".xlsx,.csv" />
+            </div>
+            <div class="field">
+              <label for="bulk-app">Attribute to Project</label>
+              <select id="bulk-app"><option value="">Admin Console</option>${appOpts}</select>
+            </div>
+            <button id="bulk-parse-btn" class="btn btn-navy">Preview File</button>
+          </div>
+        </div>
+
+        <div id="bulk-preview-card" class="card hidden stack-md">
+          <div class="row-between">
+            <div>
+              <div class="card-title">Bulk Preview</div>
+              <div id="bulk-summary" class="small muted"></div>
+            </div>
+            <button id="bulk-send-btn" class="btn btn-gold">Send Bulk Messages</button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Row</th><th>From</th><th>To (Single / Dual)</th><th>Parsed Numbers</th><th>Content</th></tr></thead>
+              <tbody id="bulk-tbody"></tbody>
+            </table>
+          </div>
+          <div id="bulk-results" class="hidden stack-sm"></div>
+        </div>
+      </div>
+    `;
+
+    function readFileAsBase64(file) {
+      return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ""));
+        reader.onerror = () => reject(new Error("Failed to read file."));
+        reader.readAsDataURL(file);
+      });
+    }
+
+    $("#bulk-parse-btn").onclick = async () => {
+      const f = $("#bulk-file").files[0];
+      if (!f) { toast("Please choose an .xlsx or .csv file first.", "err"); return; }
+      const b64 = await readFileAsBase64(f);
+      const r = await api("/api/admin/bulk/parse", { method: "POST", body: { filename: f.name, file_base64: b64 } });
+      if (!r.ok) { toast(r.data.message || "Failed to parse file.", "err"); return; }
+      parsedData = r.data.parsed;
+      $("#bulk-preview-card").classList.remove("hidden");
+      $("#bulk-results").classList.add("hidden");
+      $("#bulk-summary").textContent = `${parsedData.total_rows} row(s) • ${parsedData.dual_rows} dual-number row(s) • ${parsedData.valid_recipients} valid recipient(s) • ${parsedData.invalid_recipients} invalid`;
+      $("#bulk-tbody").innerHTML = (parsedData.rows || [])
+        .map((row) => {
+          const badges = (row.recipients || [])
+            .map((rec) => rec.valid
+              ? `<span class="pill pill-ok mono">${esc(rec.normalized)}</span>`
+              : `<span class="pill pill-err">${esc(rec.raw || "Empty")}: ${esc(rec.error)}</span>`)
+            .join(" ");
+          return `
+            <tr>
+              <td>#${row.row_number}</td>
+              <td>${esc(row.from || "—")}</td>
+              <td class="mono small">${esc(row.to_raw)} ${row.is_dual ? `<span class="pill pill-gold">DUAL</span>` : ""}</td>
+              <td><div class="row" style="gap:4px;">${badges}</div></td>
+              <td style="max-width:300px; word-break:break-word;">${esc(row.content || "(empty)")}</td>
+            </tr>`;
+        })
+        .join("");
+      toast(`Parsed ${parsedData.valid_recipients} valid recipient(s).`, "ok");
+    };
+
+    $("#bulk-send-btn").onclick = async () => {
+      if (!parsedData || !(parsedData.expanded || []).length) {
+        toast("No valid recipients to send.", "err");
+        return;
+      }
+      const btn = $("#bulk-send-btn");
+      btn.disabled = true;
+      btn.textContent = "Sending Bulk...";
+      const items = parsedData.expanded.filter((x) => x.has_content).map((x) => ({ from: x.from, to: x.to, content: x.content }));
+      const r = await api("/api/admin/bulk/send", { method: "POST", body: { app_id: $("#bulk-app").value, items } });
+      btn.disabled = false;
+      btn.textContent = "Send Bulk Messages";
+      const resBox = $("#bulk-results");
+      resBox.classList.remove("hidden");
+      const summaryCls = r.data.sent > 0 ? "alert-success" : "alert-danger";
+      const detailRows = (r.data.results || [])
+        .map((x) => `<div class="event-item ${x.status === "sent" ? "success" : "error"}"><strong>${esc(x.to)}</strong> — ${esc(x.status.toUpperCase())}${x.error ? `: ${esc(x.error)}` : ""}</div>`)
+        .join("");
+      resBox.innerHTML = `<div class="alert ${summaryCls}">${esc(r.data.message || "Completed.")}</div><div class="event-feed">${detailRows}</div>`;
+    };
+  }
+
+  // ---- 5c. Business Formats & Invoice PDF Builder (Hospital / School / Shop) ----
+  async function renderFormats() {
+    const [profRes, waRes] = await Promise.all([api("/api/admin/profiles"), api("/api/admin/whatsapp/status")]);
+    const profiles = profRes.data.profiles || [];
+    updateWaIndicators(waRes.data.whatsapp);
+    const profOpts = profiles.map((p) => `<option value="${esc(p.id)}">${esc(p.business_name)} (${esc(p.category.toUpperCase())})</option>`).join("");
+
+    const profileCards = profiles
+      .map(
+        (p) => `
+      <div class="card stack-sm">
+        <div class="row-between">
+          <div>
+            <div class="card-title">${esc(p.business_name)}</div>
+            <div class="small muted">${esc(p.tagline || "Saved business profile")} • Profile ID: <span class="mono">${esc(p.id)}</span></div>
+          </div>
+          <span class="pill pill-gold">${esc(p.category.toUpperCase())}</span>
+        </div>
+        <div class="small muted">Currency: <strong>${esc(p.currency)}</strong> • Thank You: ${esc(p.thank_you_note)}</div>
+        <div class="row">
+          <button class="btn btn-cream btn-sm" data-edit-prof="${esc(p.id)}">Edit Format</button>
+          <button class="btn btn-outline btn-sm" data-del-prof="${esc(p.id)}">Delete</button>
+        </div>
+      </div>`
+      )
+      .join("");
+
+    $("#content").innerHTML = `
+      <div class="stack-lg">
+        <div class="card card-cream row-between">
+          <div>
+            <div class="card-title">Saved Business / Industry Formats</div>
+            <div class="small muted">Setup once for Hospital, School, Shop/Retail, or Custom business. Reuse in invoices &amp; API calls via <code>profile_id</code>.</div>
+          </div>
+          <button id="btn-new-prof" class="btn btn-gold">+ Add Business Profile</button>
+        </div>
+        <div class="grid-3">${profileCards || `<div class="card muted">No profiles yet.</div>`}</div>
+
+        <div class="card stack-md">
+          <div class="card-title">Invoice / Receipt PDF Generator &amp; WhatsApp Sender</div>
+          <div class="grid-3">
+            <div class="field">
+              <label>Business Profile (Hospital / School / Shop)</label>
+              <select id="inv-profile">${profOpts}</select>
+            </div>
+            <div class="field">
+              <label>Customer / Patient / Student Name</label>
+              <input id="inv-customer" placeholder="e.g. Ramesh Kumar" value="Valued Customer" />
+            </div>
+            <div class="field">
+              <label>Recipient WhatsApp Phone</label>
+              <input id="inv-phone" placeholder="+919876543210" />
+            </div>
+          </div>
+          <div class="grid-3">
+            <div class="field"><label>Invoice / Bill Number</label><input id="inv-no" placeholder="Auto-generated if blank" /></div>
+            <div class="field"><label>Discount</label><input id="inv-discount" type="number" min="0" step="0.01" value="0" /></div>
+            <div class="field"><label>Tax (%)</label><input id="inv-tax" type="number" min="0" step="0.1" value="0" /></div>
+          </div>
+
+          <div class="stack-sm">
+            <div class="row-between">
+              <strong class="small" style="text-transform:uppercase; color:var(--navy-800);">Products / Services / Fees</strong>
+              <button type="button" class="btn btn-cream btn-sm" id="inv-add-item">+ Add Row</button>
+            </div>
+            <div id="inv-items" class="stack-sm"></div>
+            <div class="row-between card card-cream" style="padding:12px 16px;">
+              <div class="small muted">Auto-calculated Grand Total</div>
+              <div id="inv-grand-total" style="font-family:Georgia,serif; font-size:22px; font-weight:700; color:var(--navy-900);">₹0.00</div>
+            </div>
+          </div>
+
+          <div class="field">
+            <label>Thank You Message (printed on PDF &amp; used as WhatsApp caption)</label>
+            <input id="inv-thankyou" value="Thank you for your business! Visit again." />
+          </div>
+
+          <div id="inv-status" class="hidden"></div>
+          <div class="row">
+            <button type="button" class="btn btn-navy" id="inv-download-btn">Download Invoice PDF</button>
+            <button type="button" class="btn btn-gold" id="inv-send-btn">Generate &amp; Send PDF on WhatsApp</button>
+          </div>
+        </div>
+      </div>
+    `;
+
+    const itemsWrap = $("#inv-items");
+    function addItemRow(name = "", qty = 1, price = 0) {
+      const row = document.createElement("div");
+      row.className = "grid-3 inv-row";
+      row.style.alignItems = "end";
+      row.innerHTML = `
+        <div class="field"><label>Product / Service</label><input class="it-name" placeholder="Item name" value="${esc(name)}" /></div>
+        <div class="grid-2" style="gap:8px;">
+          <div class="field"><label>Qty</label><input class="it-qty" type="number" min="1" step="1" value="${esc(qty)}" /></div>
+          <div class="field"><label>Price</label><input class="it-price" type="number" min="0" step="0.01" value="${esc(price)}" /></div>
+        </div>
+        <button type="button" class="btn btn-outline btn-sm it-del">Remove</button>
+      `;
+      row.querySelector(".it-del").onclick = () => { row.remove(); calcTotal(); };
+      row.querySelectorAll("input").forEach((inp) => inp.addEventListener("input", calcTotal));
+      itemsWrap.appendChild(row);
+      calcTotal();
+    }
+
+    function collectInvoice() {
+      const items = $$(".inv-row", itemsWrap).map((r) => ({
+        name: r.querySelector(".it-name").value.trim() || "Item",
+        qty: Number(r.querySelector(".it-qty").value || 1),
+        price: Number(r.querySelector(".it-price").value || 0),
+      }));
+      return {
+        profile_id: $("#inv-profile").value,
+        to: $("#inv-phone").value.trim(),
+        invoice: {
+          customer_name: $("#inv-customer").value.trim() || "Valued Customer",
+          customer_phone: $("#inv-phone").value.trim(),
+          invoice_number: $("#inv-no").value.trim(),
+          discount: Number($("#inv-discount").value || 0),
+          tax_percent: Number($("#inv-tax").value || 0),
+          thank_you_message: $("#inv-thankyou").value.trim(),
+          items,
+        },
+      };
+    }
+
+    function calcTotal() {
+      const p = profiles.find((x) => x.id === $("#inv-profile").value);
+      const sym = p?.currency || "₹";
+      const inv = collectInvoice().invoice;
+      const sub = inv.items.reduce((s, x) => s + (x.qty * x.price), 0);
+      const taxable = Math.max(0, sub - inv.discount);
+      const grand = taxable + taxable * (inv.tax_percent / 100);
+      $("#inv-grand-total").textContent = `${sym}${grand.toFixed(2)}`;
+    }
+
+    $("#inv-profile").onchange = () => {
+      const p = profiles.find((x) => x.id === $("#inv-profile").value);
+      if (p?.thank_you_note) $("#inv-thankyou").value = p.thank_you_note;
+      calcTotal();
+    };
+    $("#inv-discount").oninput = calcTotal;
+    $("#inv-tax").oninput = calcTotal;
+    $("#inv-add-item").onclick = () => addItemRow("", 1, 0);
+    addItemRow("Consultation / Product A", 1, 500);
+
+    $("#inv-download-btn").onclick = async () => {
+      const payload = collectInvoice();
+      const res = await fetch("/api/admin/invoices/pdf", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok) { toast("Could not generate PDF.", "err"); return; }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = (payload.invoice.invoice_number || "ND_Invoice") + ".pdf";
+      a.click();
+      URL.revokeObjectURL(url);
+      toast("Invoice PDF downloaded.", "ok");
+    };
+
+    $("#inv-send-btn").onclick = async () => {
+      const payload = collectInvoice();
+      const out = $("#inv-status");
+      if (!payload.to) { toast("Enter recipient WhatsApp phone number.", "err"); return; }
+      const btn = $("#inv-send-btn");
+      btn.disabled = true;
+      btn.textContent = "Sending PDF...";
+      const r = await api("/api/admin/invoices/send", { method: "POST", body: payload });
+      btn.disabled = false;
+      btn.textContent = "Generate & Send PDF on WhatsApp";
+      if (r.ok && r.data.status === "sent") {
+        out.className = "alert alert-success";
+        out.textContent = `Invoice PDF (${r.data.filename}) sent & verified in WhatsApp chat!`;
+        toast("Invoice PDF sent!", "ok");
+      } else if (r.data && r.data.status === "sent_unconfirmed") {
+        out.className = "alert alert-warning";
+        out.textContent = `UNCERTAIN (HTTP ${r.status}): ${r.data.message || "Preview closed, but outgoing bubble was not confirmed. Check chat before retrying."}`;
+        toast("Invoice send unconfirmed — check chat.", "err");
+      } else {
+        out.className = "alert alert-danger";
+        out.textContent = `HTTP ${r.status} (${r.data.error || r.data.error_code || "failed"}): ${r.data.message}`;
+        toast("PDF not sent — see status message.", "err");
+      }
+    };
+
+    function openProfileModal(existing = null) {
+      openModal({
+        title: existing ? `Edit Format: ${existing.business_name}` : "New Business / Industry Format",
+        bodyHtml: `
+          <div class="stack-md">
+            <div class="grid-2">
+              <div class="field"><label>Business Type (Any: Hospital, School, Shop, Clinic, Agency, etc.)</label>
+                <input id="pf-cat" list="pf-cat-list" value="${esc(existing?.category || "")}" placeholder="e.g. Hospital, School, Shop, Restaurant, Agency" required />
+                <datalist id="pf-cat-list">
+                  <option value="Hospital"></option>
+                  <option value="Clinic"></option>
+                  <option value="School"></option>
+                  <option value="College"></option>
+                  <option value="Shop / Retail"></option>
+                  <option value="Restaurant"></option>
+                  <option value="Agency"></option>
+                  <option value="Coaching"></option>
+                  <option value="Salon"></option>
+                  <option value="Service Business"></option>
+                </datalist>
+              </div>
+              <div class="field"><label>Currency Symbol</label><input id="pf-cur" value="${esc(existing?.currency || "₹")}" /></div>
+            </div>
+            <div class="field"><label>Business / Organization Name</label><input id="pf-name" value="${esc(existing?.business_name || "")}" placeholder="Enter your business name" required /></div>
+            <div class="field"><label>Tagline / Subtitle</label><input id="pf-tag" value="${esc(existing?.tagline || "")}" /></div>
+            <div class="grid-2">
+              <div class="field"><label>Phone</label><input id="pf-phone" value="${esc(existing?.phone || "")}" /></div>
+              <div class="field"><label>Email</label><input id="pf-email" value="${esc(existing?.email || "")}" /></div>
+            </div>
+            <div class="field"><label>Address</label><input id="pf-addr" value="${esc(existing?.address || "")}" /></div>
+            <div class="field"><label>Thank You Message (printed on PDF)</label><input id="pf-ty" value="${esc(existing?.thank_you_note || "Thank you for choosing us!")}" /></div>
+            <div class="field"><label>Default WhatsApp Message Sent With PDF (optional)</label><input id="pf-tpl" value="${esc(existing?.default_template || "")}" placeholder="e.g. Please find your invoice attached. Thank you!" /></div>
+          </div>
+        `,
+        footerHtml: `<button class="btn btn-outline" id="pf-cancel">Cancel</button><button class="btn btn-gold" id="pf-save">${existing ? "Save Format" : "Create Format"}</button>`,
+        onMount: () => {
+          $("#pf-cancel").onclick = closeModal;
+          $("#pf-save").onclick = async () => {
+            const body = {
+              category: $("#pf-cat").value,
+              currency: $("#pf-cur").value.trim() || "₹",
+              business_name: $("#pf-name").value.trim(),
+              tagline: $("#pf-tag").value.trim(),
+              phone: $("#pf-phone").value.trim(),
+              email: $("#pf-email").value.trim(),
+              address: $("#pf-addr").value.trim(),
+              thank_you_note: $("#pf-ty").value.trim(),
+              default_template: $("#pf-tpl").value.trim(),
+            };
+            const url = existing ? `/api/admin/profiles/${existing.id}` : "/api/admin/profiles";
+            const res = await api(url, { method: existing ? "PUT" : "POST", body });
+            if (!res.ok) { toast(res.data.message || "Save failed.", "err"); return; }
+            closeModal();
+            toast("Business format saved.", "ok");
+            renderFormats();
+          };
+        },
+      });
+    }
+
+    $("#btn-new-prof").onclick = () => openProfileModal(null);
+    $$("[data-edit-prof]").forEach((b) => {
+      b.onclick = () => openProfileModal(profiles.find((x) => x.id === b.dataset.editProf));
+    });
+    $$("[data-del-prof]").forEach((b) => {
+      b.onclick = async () => {
+        const res = await api(`/api/admin/profiles/${b.dataset.delProf}`, { method: "DELETE" });
+        if (res.ok) { toast("Profile deleted.", "ok"); renderFormats(); }
+      };
+    });
+  }
+
+  // ---- 6. OTP Management ----
+  async function renderOtp() {
+    const [otpsRes, waRes] = await Promise.all([api("/api/admin/otps"), api("/api/admin/whatsapp/status")]);
+    updateWaIndicators(waRes.data.whatsapp);
+    const otps = otpsRes.data.otps || [];
+
+    const rows = otps.length
+      ? otps
+          .map(
+            (o) => `
+          <tr>
+            <td class="mono small">${esc(o.id)}</td>
+            <td class="mono">${esc(o.recipient)}</td>
+            <td>${esc(o.purpose)}</td>
+            <td>${o.attempts}/${o.max_attempts}</td>
+            <td><span class="pill ${o.status === "verified" ? "pill-ok" : (o.status === "sent" ? "pill-gold" : "pill-err")}">${esc(o.status)}</span></td>
+            <td class="small muted">${fmtDate(o.expires_at)}</td>
+          </tr>`
+          )
+          .join("")
+      : `<tr><td colspan="6" class="muted">No OTP records yet.</td></tr>`;
+
+    $("#content").innerHTML = `
+      <div class="stack-lg">
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-title" style="margin-bottom:12px;">Send Real OTP</div>
+            <form id="otp-send-form" class="stack-md">
+              <div class="field"><label>Recipient Phone</label><input id="otp-to" required placeholder="+919876543210" /></div>
+              <div class="grid-2">
+                <div class="field"><label>Purpose</label><input id="otp-purpose" value="login" /></div>
+                <div class="field"><label>Code Length</label><select id="otp-len"><option value="4">4 digits</option><option value="6" selected>6 digits</option><option value="8">8 digits</option></select></div>
+              </div>
+              <div id="otp-send-out" class="hidden"></div>
+              <button class="btn btn-gold" type="submit" id="otp-send-btn">Generate &amp; Send OTP</button>
+            </form>
+            <div class="small muted" style="margin-top:10px;">Raw OTP codes are never stored in the database and never returned in API responses.</div>
+          </div>
+
+          <div class="card">
+            <div class="card-title" style="margin-bottom:12px;">Verify OTP Code</div>
+            <form id="otp-verify-form" class="stack-md">
+              <div class="field"><label>OTP ID (optional if Phone provided)</label><input id="v-otp-id" placeholder="otp_..." /></div>
+              <div class="field"><label>Recipient Phone</label><input id="v-otp-to" placeholder="+919876543210" /></div>
+              <div class="field"><label>6-Digit Code</label><input id="v-otp-code" required placeholder="Enter code received on WhatsApp" /></div>
+              <div id="otp-verify-out" class="hidden"></div>
+              <button class="btn btn-navy" type="submit">Verify OTP</button>
+            </form>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title" style="margin-bottom:12px;">Recent OTP Audit Log</div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>OTP ID</th><th>Recipient</th><th>Purpose</th><th>Attempts</th><th>Status</th><th>Expires At</th></tr></thead>
+              <tbody>${rows}</tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    `;
+
+    $("#otp-send-form").onsubmit = async (e) => {
+      e.preventDefault();
+      const out = $("#otp-send-out");
+      const btn = $("#otp-send-btn");
+      btn.disabled = true;
+      const r = await api("/api/admin/otp/send", {
+        method: "POST",
+        body: {
+          to: $("#otp-to").value.trim(),
+          purpose: $("#otp-purpose").value.trim(),
+          length: Number($("#otp-len").value),
+        },
+      });
+      btn.disabled = false;
+      if (r.ok) {
+        out.className = "alert alert-success";
+        out.textContent = `OTP dispatched! OTP ID: ${r.data.otp_id} • Expires: ${fmtDate(r.data.expires_at)}`;
+        $("#v-otp-id").value = r.data.otp_id;
+        $("#v-otp-to").value = $("#otp-to").value.trim();
+        toast("OTP sent via WhatsApp.", "ok");
+      } else {
+        out.className = "alert alert-danger";
+        out.textContent = `HTTP ${r.status} (${r.data.error}): ${r.data.message}`;
+        toast("OTP delivery failed.", "err");
+      }
+      setTimeout(() => renderOtp(), 400);
+    };
+
+    $("#otp-verify-form").onsubmit = async (e) => {
+      e.preventDefault();
+      const out = $("#otp-verify-out");
+      const r = await api("/api/admin/otp/verify", {
+        method: "POST",
+        body: {
+          otp_id: $("#v-otp-id").value.trim(),
+          to: $("#v-otp-to").value.trim(),
+          code: $("#v-otp-code").value.trim(),
+        },
+      });
+      if (r.ok && r.data.verified) {
+        out.className = "alert alert-success";
+        out.textContent = `Verified! OTP ${r.data.otp_id} accepted.`;
+        toast("OTP verified!", "ok");
+      } else {
+        out.className = "alert alert-danger";
+        out.textContent = `${r.data.error || "invalid"}: ${r.data.message}`;
+      }
+    };
+  }
+
+  // ---- 7. Message History ----
+  async function renderHistory() {
+    $("#content").innerHTML = `
+      <div class="stack-md">
+        <div class="card card-cream">
+          <form id="hist-filter" class="row" style="align-items:flex-end;">
+            <div class="field" style="flex:1; min-width:180px;">
+              <label>Search</label>
+              <input id="h-search" placeholder="Phone, message, reference, ID..." />
+            </div>
+            <div class="field" style="min-width:140px;">
+              <label>Status</label>
+              <select id="h-status"><option value="">All</option><option value="sent">Sent</option><option value="failed">Failed</option></select>
+            </div>
+            <div class="field" style="min-width:130px;">
+              <label>Type</label>
+              <select id="h-kind"><option value="">All</option><option value="text">Text</option><option value="otp">OTP</option></select>
+            </div>
+            <button class="btn btn-navy" type="submit">Apply Filters</button>
+            <a class="btn btn-gold" href="/api/admin/messages/export" download>Export CSV</a>
+          </form>
+        </div>
+
+        <div class="card">
+          <div id="hist-count" class="small muted" style="margin-bottom:10px;">Loading...</div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>ID</th><th>Recipient</th><th>Message / Masked OTP</th><th>Type</th><th>Status</th><th>App</th><th>Error / Info</th><th>Created</th></tr>
+              </thead>
+              <tbody id="hist-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    `;
+
+    async function load() {
+      const qs = new URLSearchParams({
+        search: $("#h-search").value.trim(),
+        status: $("#h-status").value,
+        kind: $("#h-kind").value,
+        limit: "100",
+      });
+      const r = await api(`/api/admin/messages?${qs.toString()}`);
+      if (!r.ok) return;
+      const rows = r.data.messages || [];
+      $("#hist-count").textContent = `Showing ${rows.length} of ${r.data.total || 0} message record(s)`;
+      $("#hist-tbody").innerHTML = rows.length
+        ? rows
+            .map(
+              (m) => `
+            <tr>
+              <td class="mono small">${esc(m.id)}</td>
+              <td class="mono">${esc(m.recipient)}</td>
+              <td style="max-width:260px; word-break:break-word;">${esc(m.body)}</td>
+              <td><span class="pill ${m.kind === "otp" ? "pill-gold" : "pill-info"}">${esc(m.kind)}</span></td>
+              <td><span class="pill ${m.status === "sent" ? "pill-ok" : "pill-err"}">${esc(m.status)}</span></td>
+              <td>${esc(m.app_name || "Admin Console")}</td>
+              <td class="small" style="color:var(--err); max-width:220px;">${esc(m.error_message || "")}</td>
+              <td class="small muted">${fmtDate(m.created_at)}</td>
+            </tr>`
+            )
+            .join("")
+        : `<tr><td colspan="8" class="muted">No matching records found.</td></tr>`;
+    }
+
+    $("#hist-filter").onsubmit = (e) => { e.preventDefault(); load(); };
+    load();
+  }
+
+  // ---- 8. API Documentation & Live Tester ----
+  async function renderDocs() {
+    const sRes = await api("/api/admin/settings");
+    const base = sRes.data?.effective_base_url || state.baseUrl;
+    state.baseUrl = base;
+
+    const endpoints = [
+      { method: "POST", path: "/messages/send", desc: "Send a text WhatsApp message through the live connected session.", sample: `{\n  "to": "+919876543210",\n  "message": "Hello from Naidu Nexus!",\n  "reference_id": "ORD-1001"\n}` },
+      { method: "POST", path: "/documents/send", desc: "Send a real PDF/document attachment (via file_base64) OR auto-generate & send an Invoice PDF from a saved Hospital/School/Shop profile (via invoice + profile_id).", sample: `{\n  "to": "+919876543210",\n  "profile_id": "<YOUR_PROFILE_ID>",\n  "caption": "Thank you for your purchase!",\n  "invoice": {\n    "customer_name": "Customer Name",\n    "items": [{ "name": "Product A", "qty": 2, "price": 500 }],\n    "tax_percent": 18,\n    "thank_you_message": "Thank you for shopping with us!"\n  }\n}` },
+      { method: "POST", path: "/otp/send", desc: "Generate a cryptographically random OTP, store only its hash, and deliver via WhatsApp.", sample: `{\n  "to": "+919876543210",\n  "purpose": "login",\n  "length": 6,\n  "ttl_seconds": 300\n}` },
+      { method: "POST", path: "/otp/verify", desc: "Verify an OTP code with constant-time comparison, expiry, and attempt limits.", sample: `{\n  "to": "+919876543210",\n  "code": "123456",\n  "purpose": "login"\n}` },
+      { method: "GET", path: "/account/status", desc: "Inspect live WhatsApp connection status, session state, and application info.", sample: "" },
+      { method: "GET", path: "/usage", desc: "Fetch request counts, message/OTP totals, daily limits, and remaining quota.", sample: "" },
+    ];
+
+    const docCards = endpoints
+      .map(
+        (ep) => `
+      <div class="card stack-sm">
+        <div class="row">
+          <span class="pill ${ep.method === "POST" ? "pill-gold" : "pill-ok"}">${ep.method}</span>
+          <span class="mono" style="font-weight:700;">${esc(base + ep.path)}</span>
+        </div>
+        <p class="small muted">${esc(ep.desc)}</p>
+        ${ep.sample ? `<div class="code-box">${esc(ep.sample)}</div>` : ""}
+      </div>`
+      )
+      .join("");
+
+    const envExample = `ND_WHATSAPP_ENABLED=true\nND_WHATSAPP_API_BASE_URL=${base}\nND_WHATSAPP_API_KEY=PASTE_YOUR_GENERATED_KEY`;
+
+    const aiPrompt = `Integrate ND WhatsApp Gateway (Naidu Digital) into my backend application.
+
+RULES:
+- NEVER expose the API key in frontend/browser code. All requests must run from the secure backend.
+- Read configuration from environment variables:
+  ND_WHATSAPP_ENABLED=true
+  ND_WHATSAPP_API_BASE_URL=${base}
+  ND_WHATSAPP_API_KEY=PASTE_YOUR_GENERATED_KEY
+- Authenticate every request with header:
+  Authorization: Bearer <ND_WHATSAPP_API_KEY>
+  (or X-API-Key: <ND_WHATSAPP_API_KEY>)
+- Content-Type: application/json
+
+AVAILABLE ENDPOINTS:
+1. POST ${base}/messages/send
+   Body: { "to": "+919876543210", "message": "Hello!", "reference_id": "optional-id" }
+2. POST ${base}/documents/send
+   Option A (PDF/file base64): { "to": "+919876543210", "filename": "invoice.pdf", "file_base64": "...", "caption": "Your invoice" }
+   Option B (Auto-generate Invoice PDF): { "to": "+919876543210", "profile_id": "<YOUR_PROFILE_ID>", "caption": "Your invoice", "invoice": { "customer_name": "Name", "items": [{ "name": "Item", "qty": 1, "price": 500 }], "tax_percent": 18, "discount": 0, "thank_you_message": "Thank you!" } }
+3. POST ${base}/otp/send
+   Body: { "to": "+919876543210", "purpose": "login", "length": 6, "ttl_seconds": 300 }
+4. POST ${base}/otp/verify
+   Body: { "to": "+919876543210", "code": "123456", "purpose": "login" }
+5. GET ${base}/account/status
+   Returns real WhatsApp connection status (connected: true/false).
+6. GET ${base}/usage
+   Returns message/OTP/request usage and daily limits.
+
+ERROR HANDLING:
+- 401: missing_api_key / invalid_api_key
+- 403: api_key_revoked / application_disabled
+- 429: rate_limit_exceeded / daily_limit_exceeded
+- 503: whatsapp_not_connected (prompt admin to scan QR in gateway dashboard)
+- Handle non-200 responses gracefully without faking success.
+
+Create a clean, reusable backend service module (sendMessage, sendPdf, sendInvoicePdf, sendOtp, verifyOtp, getStatus, getUsage) using these exact endpoints and environment variables.`;
+
+    const curlExample = `curl -X POST "${base}/messages/send" \\\n  -H "Authorization: Bearer ndwhatsapp_YOUR_GENERATED_KEY" \\\n  -H "Content-Type: application/json" \\\n  -d '{"to":"+919876543210","message":"Hello from Naidu Digital"}'`;
+
+    const pyExample = `import requests\n\nresp = requests.post(\n    "${base}/otp/send",\n    headers={"X-API-Key": "ndwhatsapp_YOUR_GENERATED_KEY"},\n    json={"to": "+919876543210", "purpose": "login", "length": 6, "ttl_seconds": 300},\n    timeout=45,\n)\nprint(resp.status_code, resp.json())`;
+
+    $("#content").innerHTML = `
+      <div class="stack-lg">
+        <div class="card card-navy stack-sm">
+          <div class="row-between">
+            <div>
+              <div class="card-title">External Application Integration (.env)</div>
+              <div class="small muted">All API calls must execute from your application's secure backend — never from browsers.</div>
+            </div>
+            <button class="btn btn-gold btn-sm" id="doc-copy-env">Copy .env</button>
+          </div>
+          <div class="code-box">${esc(envExample)}</div>
+        </div>
+
+        <div class="card card-cream stack-sm">
+          <div class="row-between">
+            <div>
+              <div class="card-title">Built-in Copyable Integration Prompt (For Any Other Web Project / AI)</div>
+              <div class="small muted">Paste this prompt into any AI coding assistant or share with a developer — it automatically understands all endpoints, PDFs, OTP, messages, .env config, and error handling.</div>
+            </div>
+            <button class="btn btn-gold btn-sm" id="doc-copy-prompt">Copy Full Prompt</button>
+          </div>
+          <div class="code-box" style="max-height:280px; overflow-y:auto;">${esc(aiPrompt)}</div>
+        </div>
+
+        <div class="card stack-md">
+          <div class="card-title">Live Interactive API Tester</div>
+          <p class="small muted">Executes a real HTTP request against this gateway using the API key you paste below. No hardcoded responses.</p>
+          <form id="api-tester-form" class="stack-md">
+            <div class="grid-2">
+              <div class="field">
+                <label>Endpoint</label>
+                <select id="t-endpoint">
+                  <option value="GET:/api/v1/account/status">GET /api/v1/account/status</option>
+                  <option value="GET:/api/v1/usage">GET /api/v1/usage</option>
+                  <option value="POST:/api/v1/messages/send">POST /api/v1/messages/send</option>
+                  <option value="POST:/api/v1/documents/send">POST /api/v1/documents/send</option>
+                  <option value="POST:/api/v1/otp/send">POST /api/v1/otp/send</option>
+                  <option value="POST:/api/v1/otp/verify">POST /api/v1/otp/verify</option>
+                </select>
+              </div>
+              <div class="field">
+                <label>API Key (ndwhatsapp_...)</label>
+                <input id="t-key" type="password" placeholder="Paste generated ndwhatsapp_ API key" required />
+              </div>
+            </div>
+            <div class="field">
+              <label>JSON Body (for POST requests)</label>
+              <textarea id="t-body" class="mono" style="min-height:110px;">{\n  "to": "+919876543210",\n  "message": "Test message from ND Gateway API Tester"\n}</textarea>
+            </div>
+            <div class="row">
+              <button type="submit" class="btn btn-gold" id="t-send-btn">Execute Real API Call</button>
+              <span id="t-status" class="pill pill-neutral hidden"></span>
+            </div>
+          </form>
+          <div id="t-response" class="code-box hidden"></div>
+        </div>
+
+        <div class="stack-md">
+          <div class="card-title" style="font-size:17px;">REST API v1 Endpoints</div>
+          ${docCards}
+        </div>
+
+        <div class="grid-2">
+          <div class="card stack-sm">
+            <div class="card-title">cURL Example</div>
+            <div class="code-box">${esc(curlExample)}</div>
+          </div>
+          <div class="card stack-sm">
+            <div class="card-title">Python Example</div>
+            <div class="code-box">${esc(pyExample)}</div>
+          </div>
+        </div>
+      </div>
+    `;
+
+    $("#doc-copy-env").onclick = () => copyText(envExample, ".env example copied!");
+    $("#doc-copy-prompt").onclick = () => copyText(aiPrompt, "Full integration prompt copied!");
+
+    $("#api-tester-form").onsubmit = async (e) => {
+      e.preventDefault();
+      const [method, path] = $("#t-endpoint").value.split(":");
+      const key = $("#t-key").value.trim();
+      const btn = $("#t-send-btn");
+      const stEl = $("#t-status");
+      const outEl = $("#t-response");
+      btn.disabled = true;
+      stEl.classList.add("hidden");
+      outEl.classList.add("hidden");
+      try {
+        const opts = {
+          method,
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${key}`,
+          },
+        };
+        if (method === "POST") {
+          opts.body = $("#t-body").value;
+        }
+        const t0 = performance.now();
+        const res = await fetch(path, opts);
+        const ms = Math.round(performance.now() - t0);
+        const text = await res.text();
+        let pretty = text;
+        try { pretty = JSON.stringify(JSON.parse(text), null, 2); } catch {}
+        stEl.className = "pill " + (res.ok ? "pill-ok" : "pill-err");
+        stEl.textContent = `HTTP ${res.status} • ${ms} ms`;
+        stEl.classList.remove("hidden");
+        outEl.textContent = pretty;
+        outEl.classList.remove("hidden");
+      } catch (err) {
+        stEl.className = "pill pill-err";
+        stEl.textContent = "Network Error";
+        stEl.classList.remove("hidden");
+        outEl.textContent = String(err);
+        outEl.classList.remove("hidden");
+      } finally {
+        btn.disabled = false;
+      }
+    };
+  }
+
+  // ---- 9. Settings ----
+  async function renderSettings() {
+    const r = await api("/api/admin/settings");
+    if (!r.ok) return;
+    const s = r.data.settings || {};
+
+    $("#content").innerHTML = `
+      <div class="stack-lg">
+        <div class="card">
+          <div class="card-title" style="margin-bottom:14px;">Gateway Configuration</div>
+          <form id="settings-form" class="stack-md">
+            <div class="field">
+              <label for="s-base-url">Public Gateway Base URL (optional, e.g. https://gateway.yourdomain.com/api/v1)</label>
+              <input id="s-base-url" value="${esc(s.gateway_base_url || "")}" placeholder="${esc(r.data.effective_base_url)}" />
+            </div>
+            <div class="grid-3">
+              <div class="field"><label>Default OTP Length</label><input id="s-otp-len" type="number" min="4" max="8" value="${esc(s.otp_default_length || "6")}" /></div>
+              <div class="field"><label>Default OTP TTL (sec)</label><input id="s-otp-ttl" type="number" min="30" max="3600" value="${esc(s.otp_default_ttl_seconds || "300")}" /></div>
+              <div class="field"><label>OTP Max Attempts</label><input id="s-otp-max" type="number" min="1" max="10" value="${esc(s.otp_max_attempts || "5")}" /></div>
+            </div>
+            <div class="field">
+              <label>Default OTP Template (placeholders: {brand}, {code}, {minutes}, {purpose})</label>
+              <input id="s-otp-tpl" value="${esc(s.otp_default_template || "")}" />
+            </div>
+            <div class="grid-3">
+              <div class="field"><label>Default Rate Limit / min</label><input id="s-rate" type="number" min="1" value="${esc(s.default_rate_limit_per_min || "60")}" /></div>
+              <div class="field"><label>Default Daily Limit</label><input id="s-daily" type="number" min="1" value="${esc(s.default_daily_limit || "1000")}" /></div>
+              <div class="field"><label>WhatsApp Send Timeout (sec)</label><input id="s-timeout" type="number" min="15" max="120" value="${esc(s.wa_send_timeout_seconds || "35")}" /></div>
+            </div>
+            <div class="grid-2">
+              <div class="field">
+                <label>Browser Channel (for WhatsApp Web QR)</label>
+                <select id="s-browser">
+                  <option value="auto" ${s.wa_browser_channel === "auto" ? "selected" : ""}>Auto Detect (Chrome &rarr; Edge &rarr; Chromium)</option>
+                  <option value="chrome" ${s.wa_browser_channel === "chrome" ? "selected" : ""}>Google Chrome</option>
+                  <option value="msedge" ${s.wa_browser_channel === "msedge" ? "selected" : ""}>Microsoft Edge</option>
+                </select>
+              </div>
+              <div class="field">
+                <label>Browser Visibility</label>
+                <select id="s-headless">
+                  <option value="true" ${s.wa_headless !== "false" ? "selected" : ""}>Headless (Background — Recommended)</option>
+                  <option value="false" ${s.wa_headless === "false" ? "selected" : ""}>Visible Window (Debug)</option>
+                </select>
+              </div>
+            </div>
+            <div class="row">
+              <button type="submit" class="btn btn-gold">Save Settings</button>
+              <a class="btn btn-outline" href="/api/admin/backup" download>Download SQLite Backup</a>
+            </div>
+          </form>
+        </div>
+
+        <div class="card">
+          <div class="card-title" style="margin-bottom:14px;">Trusted Devices</div>
+          <div id="trusted-devices-list" class="small muted">Loading authorized devices...</div>
+        </div>
+
+        <div class="card">
+          <div class="card-title" style="margin-bottom:14px;">Change Administrator Password</div>
+          <form id="pw-form" class="grid-3" style="align-items:end;">
+            <div class="field"><label>Current Password</label><input id="pw-cur" type="password" required /></div>
+            <div class="field"><label>New Password (min 8 chars)</label><input id="pw-new" type="password" required minlength="8" /></div>
+            <button type="submit" class="btn btn-navy">Update Password</button>
+          </form>
+        </div>
+      </div>
+    `;
+
+    $("#settings-form").onsubmit = async (e) => {
+      e.preventDefault();
+      const res = await api("/api/admin/settings", {
+        method: "PUT",
+        body: {
+          gateway_base_url: $("#s-base-url").value.trim(),
+          otp_default_length: $("#s-otp-len").value,
+          otp_default_ttl_seconds: $("#s-otp-ttl").value,
+          otp_max_attempts: $("#s-otp-max").value,
+          otp_default_template: $("#s-otp-tpl").value.trim(),
+          default_rate_limit_per_min: $("#s-rate").value,
+          default_daily_limit: $("#s-daily").value,
+          wa_send_timeout_seconds: $("#s-timeout").value,
+          wa_browser_channel: $("#s-browser").value,
+          wa_headless: $("#s-headless").value,
+        },
+      });
+      if (res.ok) toast("Settings saved successfully.", "ok");
+      else toast(res.data.message || "Failed to save settings.", "err");
+    };
+
+    $("#pw-form").onsubmit = async (e) => {
+      e.preventDefault();
+      const res = await api("/api/admin/auth/change-password", {
+        method: "POST",
+        body: { current_password: $("#pw-cur").value, new_password: $("#pw-new").value },
+      });
+      if (res.ok) {
+        $("#pw-cur").value = "";
+        $("#pw-new").value = "";
+        toast("Administrator password updated.", "ok");
+      } else {
+        toast(res.data.message || "Could not update password.", "err");
+      }
+    };
+
+    // Load Trusted Devices list
+    api("/api/admin/auth/devices").then((dr) => {
+      const box = $("#trusted-devices-list");
+      if (!box) return;
+      const devs = (dr.ok && dr.data.devices) || [];
+      if (!devs.length) {
+        box.textContent = "No active trusted devices registered.";
+        return;
+      }
+      box.innerHTML = devs.map((d) => `
+        <div class="row-between" style="padding:8px 0; border-bottom:1px solid var(--border);">
+          <div>
+            <strong>${esc(d.device_name || "Authorized Device")}</strong>
+            ${d.github_login ? `<span class="pill pill-neutral" style="margin-left:6px;">${esc(d.github_login)}</span>` : ""}
+            <div class="small muted">Last used: ${fmtDate(d.last_used_at)} • Expires: ${fmtDate(d.expires_at)}</div>
+          </div>
+          <button type="button" class="btn btn-danger btn-sm" data-revoke-dev="${esc(d.id)}">Revoke</button>
+        </div>
+      `).join("");
+      $$("[data-revoke-dev]").forEach((btn) => {
+        btn.onclick = async () => {
+          const rv = await api(`/api/admin/auth/devices/${btn.dataset.revokeDev}`, { method: "DELETE" });
+          if (rv.ok) {
+            toast("Trusted device revoked.", "ok");
+            renderSettings();
+          } else {
+            toast(rv.data.message || "Failed to revoke device.", "err");
+          }
+        };
+      });
+    });
+  }
+
+  // ---- Boot ----
+  async function boot() {
+    const r = await api("/api/admin/auth/state");
+    if (!r.ok) {
+      showAuth(false);
+      return;
+    }
+    if (r.data.authenticated && r.data.admin) {
+      state.admin = r.data.admin;
+      showApp();
+    } else {
+      showAuth(Boolean(r.data.needs_setup), {
+        needsDeviceUnlock: Boolean(r.data.needs_device_unlock),
+        githubOnly: Boolean(r.data.github_only),
+      });
+    }
+  }
+
+  // Disable right-click and common view-source/inspect shortcuts
+  document.addEventListener("contextmenu", (e) => e.preventDefault());
+  document.addEventListener("keydown", (e) => {
+    const k = (e.key || "").toLowerCase();
+    if (
+      e.key === "F12" ||
+      (e.ctrlKey && e.shiftKey && (k === "i" || k === "j" || k === "c")) ||
+      (e.ctrlKey && (k === "u" || k === "s"))
+    ) {
+      e.preventDefault();
+    }
+  });
+
+  boot();
+})();

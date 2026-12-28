@@ -1,13 +1,19 @@
-#!/usr/bin/env python3
-"""WhatsApp Web Service - Core attachment sending engine for ND WhatsApp Gateway.
+"""Real WhatsApp Web QR & Pairing session manager backed by Playwright + Chrome/Edge.
 
-Implements reliable document/attachment sending to WhatsApp Web with:
-- 3-layer Send button click (coordinate → force → DOM fallback)
-- 30s preview window + 40s confirmation window with structured retries
-- 6-state verification machine (never considers preview close as success)
-- File validation pipeline (MIME, extension, size, content checks)
-- Duplicate prevention with idempotency tracking
-- Controlled, state-aware retry logic (no unconditional re-clicks)
+V28 Complete Repair:
+- Dedicated Playwright worker thread (satisfies Playwright sync thread-affinity).
+- Playwright instance, BrowserContext, and Page stay alive for the ENTIRE session
+  and are stopped ONLY on explicit disconnect() or shutdown().
+- Uses launch_persistent_context() so WhatsApp Web IndexedDB/cookies persist.
+- NEVER generates fake QR codes, fake pairing codes, fake connections, or fake sends.
+- Strict live authentication detection (never treats historical chat bubbles as connected).
+- Genuine "Link with phone number" pairing-code flow (never returns ok=True with empty code).
+- Reliable image/document attachment engine:
+    * Navigates to the actual recipient chat.
+    * Handles hidden <input type="file"> AND registers expect_file_chooser() BEFORE clicking.
+    * Routes images via Photos/Videos input and PDFs/docs via Document input.
+    * Uses Playwright bounding_box() (not bbox()) with 3-layer Send button fallback.
+    * Verifies outgoing message bubble delta (preview close alone is NEVER reported as 'sent').
 """
 
 from __future__ import annotations
@@ -16,1945 +22,1375 @@ import base64
 import json
 import logging
 import os
-import random
+import queue
 import re
 import shutil
+import threading
 import time
-from datetime import datetime, timezone
+import urllib.parse
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Optional, Tuple
+from typing import Any, Callable
 
-from PIL import Image
-from playwright.sync_api import (
-    Browser,
-    Page,
-    Playwright,
-    expect,
-    Error as PlaywrightError,
+from config import RUNTIME_DIR, WA_SESSION_DIR
+from file_validation import validate_attachment as _fv_validate_attachment
+
+PREVIEW_DEADLINE_SECONDS = 30
+CONFIRMATION_DEADLINE_SECONDS = 40
+PAIRING_TIMEOUT_SECONDS = 30
+
+UNOFFICIAL_NOTICE = (
+    "Unofficial WhatsApp Web automation for authorized testing only. "
+    "Requires an active WhatsApp mobile link. Sessions may expire or disconnect, "
+    "and high-volume automated messaging may violate WhatsApp Terms of Service."
 )
-
-# ---------------------------------------------------------------------------
-# Constants & Configuration
-# ---------------------------------------------------------------------------
-
-# Timeouts (seconds)
-PREVIEW_DEADLINE_SECONDS = 30      # How long to wait for media preview to appear after attach
-CONFIRMATION_DEADLINE_SECONDS = 40  # How long to wait for message bubble confirmation
-MAX_RETRIES = 3                     # Max retry attempts for send button
-RETRY_DELAY_SECONDS = 1.5          # Delay between retries
-MAX_FILE_SIZE_BYTES = 12 * 1024 * 1024  # 12 MB max (matches gateway config)
-
-# === V27 TRAINING AI MODE ===
-# Learning mode settings - system learns from user interactions to improve send success rates
 
 TRAINING_MODE: bool = os.environ.get("ND_TRAINING_MODE", "false").lower() in ("1", "true", "yes")
 SEPARATE_MESSAGE_ATTACHMENT_TRAINING: bool = os.environ.get("ND_SEPARATE_TRAINING", "true").lower() in ("1", "true", "yes")
-TRAINING_LOG_DIR: Path = Path(os.environ.get("ND_TRAINING_DIR") or str(Path(__file__).resolve().parent.parent / "training_logs"))
-TRAINING_LOG_DIR.mkdir(parents=True, exist_ok=True)
+TRAINING_LOG_DIR: Path = Path(os.environ.get("ND_TRAINING_DIR") or str(RUNTIME_DIR / "training_logs"))
 LEARNING_RATE: float = float(os.environ.get("ND_LEARNING_RATE", "0.1"))
 AUTO_TRAIN_AFTER_COMPLETION: bool = os.environ.get("ND_AUTO_TRAIN", "false").lower() in ("1", "true", "yes")
 OFFLINE_TRAINING_MANAGEMENT: bool = os.environ.get("ND_OFFLINE_TRAINING", "false").lower() in ("1", "true", "yes")
-# When True, system queues training tasks and manages them even if desktop is shut down
-# via remote API. Training data is persisted and processed when connection restored.
-TRAINING_QUEUE_PERSISTENCE_HOURS: int = int(os.environ.get("ND_TRAINING_QUEUE_TTL", "168"))  # 7 days default
+TRAINING_QUEUE_PERSISTENCE_HOURS: int = int(os.environ.get("ND_TRAINING_QUEUE_TTL", "168"))
 
-# WhatsApp Web selectors (with fallback priority)
-ATTACH_BUTTON_SELECTORS = [
-    # Primary: button with accessible name "Attach"
-    "[aria-label='Attach']",
-    # Secondary: button with title "Attach"
-    "button[title='Attach']",
-    # Tertiary: generic file input trigger
-    "button[data-testid='attach']",
-]
-
-FILE_INPUT_SELECTORS = [
-    # Preferred: file input with accept *
-    'input[type="file"][accept="*"]',
-    # Fallback: plain file input
-    'input[type="file"]',
-    # Last resort: any input type file
-    "input[type=file]",
-]
-
-SEND_BUTTON_PREVIEW_SELECTORS = [
-    # Dialog-scoped first (most reliable)
-    "div.dialog-scoped button[data-testid='send']",
-    "div[role='dialog'] button[data-testid='send']",
-    "div[role='dialog'] button:has-text('Send')",
-    # Fallback: any visible Send button
-    "button:has-text('Send')",
-    "span:has-text('Send')",
-]
-
-OUTGOING_MESSAGE_SELECTORS = [
-    # Message bubble in chat
-    "div[data-tab='3'] > div.message-out",
-    "span[data-icon='msg']",  # message icon
-    "div.message-in.self",     # my own outgoing messages
-    "div.copyable span"        # generic copyable text (fallback)
-]
-
-# ---------------------------------------------------------------------------
-# File Validation Results
-# ---------------------------------------------------------------------------
-
-class ValidationResult:
-    """Result of file validation pipeline."""
-    def __init__(
-        self,
-        valid: bool,
-        error_code: Optional[str] = None,
-        error_message: Optional[str] = None,
-        mime_type: Optional[str] = None,
-        media_kind: Optional[str] = None,
-        filename: Optional[str] = None,
-        size_bytes: Optional[int] = None,
-    ):
-        self.valid = valid
-        self.error_code = error_code
-        self.error_message = error_message
-        self.mime_type = mime_type
-        self.media_kind = media_kind
-        self.filename = filename
-        self.size_bytes = size_bytes
+_PAIRING_CODE_RE = re.compile(r"\b([A-HJ-NP-Z0-9]{4}[-\s]?[A-HJ-NP-Z0-9]{4})\b")
 
 
-# ---------------------------------------------------------------------------
-# File Validation Pipeline
-# ---------------------------------------------------------------------------
-
-def detect_mime_type(file_path: str) -> Optional[str]:
-    """Detect MIME type from file extension and content."""
-    import mimetypes
-    ext = Path(file_path).suffix.lower()
-    mime, _ = mimetypes.guess_type(file_path)
-    return mime
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def validate_attachment(file_path: str) -> ValidationResult:
-    """Full file validation pipeline for attachment sending.
-    
-    Checks:
-    1. File exists and is readable
-    2. File size within WhatsApp limits (12 MB)
-    3. Valid extension supported by WhatsApp
-    4. MIME type detection
-    5. For images: verify actual image content
-    6. For documents: basic readability check
-    
-    Returns ValidationResult with determined media kind and MIME type.
-    """
-    import mimetypes
-    
-    p = Path(file_path)
-    
-    # 1. File existence and readability
-    if not p.is_file():
-        return ValidationResult(
-            valid=False,
-            error_code="file_not_found",
-            error_message=f"Attachment file not found: {file_path}",
-        )
-    
+def detect_available_browser() -> dict[str, Any]:
+    """Detect whether Playwright and a real Chrome/Edge/Chromium binary exist."""
+    playwright_ok = False
+    playwright_err = None
     try:
-        file_size = p.stat().st_size
-    except OSError as e:
-        return ValidationResult(
-            valid=False,
-            error_code="file_read_error",
-            error_message=f"Cannot read file: {e}",
-        )
-    
-    # 2. Size check (WhatsApp limit: 16 MB documents, but gateway caps at 12 MB)
-    if file_size > MAX_FILE_SIZE_BYTES:
-        return ValidationResult(
-            valid=False,
-            error_code="file_too_large",
-            error_message=f"File exceeds {MAX_FILE_SIZE_BYTES // (1024*1024)} MB gateway limit (actual: {file_size // 1024} KB)",
-        )
-    
-    if file_size == 0:
-        return ValidationResult(
-            valid=False,
-            error_code="empty_file",
-            error_message="File is empty",
-        )
-    
-    # 3. Extension check
-    ext = p.suffix.lower()
-    supported_extensions = {
-        '.pdf', '.docx', '.xlsx', '.csv', '.txt',
-        '.png', '.jpg', '.jpeg', '.gif', '.webp',
+        import playwright.sync_api  # noqa: F401
+        playwright_ok = True
+    except Exception as exc:
+        playwright_err = str(exc)
+
+    candidates = [
+        ("chrome", Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe")),
+        ("chrome", Path(r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe")),
+        ("msedge", Path(r"C:\Program Files\Microsoft\Edge\Application\msedge.exe")),
+        ("msedge", Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe")),
+    ]
+    found: list[dict[str, str]] = []
+    for channel, path in candidates:
+        if path.is_file() and not any(x["channel"] == channel for x in found):
+            found.append({"channel": channel, "path": str(path)})
+
+    # Also check Playwright's bundled chromium cache
+    for root in (
+        Path(os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "")),
+        Path(os.environ.get("LOCALAPPDATA", "")) / "ms-playwright",
+        Path.home() / ".cache" / "ms-playwright",
+    ):
+        if str(root) and root.is_dir() and any(root.glob("chromium-*")):
+            if not any(x["channel"] == "chromium" for x in found):
+                found.append({"channel": "chromium", "path": str(root)})
+
+    return {
+        "playwright_installed": playwright_ok,
+        "playwright_error": playwright_err,
+        "browsers": found,
+        "ready": playwright_ok and len(found) > 0,
     }
-    
-    if ext not in supported_extensions:
-        # Allow unknown extensions but flag as potentially unsupported
-        logging.warning(f"Unsupported extension '{ext}', attempting send anyway")
-    
-    # 4. MIME type detection
-    mime_type, _ = mimetypes.guess_type(str(p))
-    if mime_type is None:
-        # Fallback detection
-        if ext == '.pdf':
-            mime_type = 'application/pdf'
-        elif ext in ('.png', '.jpg', '.jpeg'):
-            mime_type = f'image/{ext.lstrip(".")}'
-        elif ext == '.docx':
-            mime_type = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
-        elif ext == '.xlsx':
-            mime_type = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
-        elif ext == '.csv':
-            mime_type = 'text/csv'
-        elif ext == '.txt':
-            mime_type = 'text/plain'
-    
-    # 5. Content validation for images
-    media_kind = "document"  # default
-    if mime_type and mime_type.startswith('image/'):
-        try:
-            with Image.open(p) as img:
-                # Verify image is valid and has reasonable dimensions
-                width, height = img.size
-                if width < 10 or height < 10:
-                    return ValidationResult(
-                        valid=False,
-                        error_code="image_too_small",
-                        error_message=f"Image too small ({width}x{height}), minimum 10x10 required",
-                    )
-                # Determine if document or image
-                media_kind = "image"
-        except Exception as e:
-            # Not a valid image, treat as document
-            logging.warning(f"File not recognized as valid image: {e}")
-            media_kind = "document"
-    
-    # 6. For PDFs/DOCS, do basic content check
-    if media_kind == "document" and ext == '.pdf':
-        try:
-            # Quick PDF readability check - try to read minimal content
-            with open(p, 'rb') as f:
-                header = f.read(5)
-                if header[:4] != b'%PDF':
-                    logging.warning("PDF file may be corrupted - header doesn't match")
-        except Exception:
-            pass
-    
-    return ValidationResult(
-        valid=True,
-        mime_type=mime_type,
-        media_kind=media_kind,
-        filename=p.name,
-        size_bytes=file_size,
-    )
 
 
-# ---------------------------------------------------------------------------
-# WhatsApp Web Service Class
-# ---------------------------------------------------------------------------
+@dataclass
+class _Command:
+    action: str
+    payload: dict[str, Any] = field(default_factory=dict)
+    event: threading.Event = field(default_factory=threading.Event)
+    result: Any = None
+    error: str | None = None
+
 
 class WhatsAppWebService:
-    """Handles WhatsApp Web automation for sending messages and attachments.
-    
-    Uses Playwright for browser control with the following capabilities:
-    - QR code-based login (no session persistence beyond device auth)
-    - Attachment sending with 3-layer click logic
-    - Send confirmation with 30s preview + 40s verification window
-    - State-aware retry logic preventing duplicate sends
-    - 6-state verification machine for clear status tracking
-    """
-    
+    """Thread-safe manager for a single real WhatsApp Web persistent browser session."""
+
     def __init__(
         self,
-        session_dir: str,
-        get_setting: callable,
-        set_setting: callable,
-    ):
-        """Initialize WhatsApp Web Service.
-        
-        Args:
-            session_dir: Directory for storing WhatsApp session data
-            get_setting: Function to retrieve gateway settings
-            set_setting: Function to save gateway settings
-        """
+        session_dir: Path | str = WA_SESSION_DIR,
+        get_setting: Callable[[str, str], str] | None = None,
+        set_setting: Callable[[dict[str, Any]], Any] | None = None,
+    ) -> None:
         self.session_dir = Path(session_dir)
-        self.get_setting = get_setting
-        self.set_setting = set_setting
-        self.browser: Optional[Browser] = None
-        self.page: Optional[Page] = None
-        self._connected = False
-        self._login_started = False
-        self._last_activity = datetime.now(timezone.utc)
-        
-        # Ensure session directory exists
         self.session_dir.mkdir(parents=True, exist_ok=True)
-    
-    # -------------------------------------------------------------------
-    # Connection Management
-    # -------------------------------------------------------------------
-    
-    def connect(self, force_new: bool = False) -> dict[str, Any]:
-        """Connect to WhatsApp Web via QR code scan.
-        
-        Uses the system Chrome or Edge browser when available, falling back
-        to Playwright's bundled Chromium. This avoids the "Browser Engine Not
-        Found" error when Playwright browsers are not installed.
-        
-        Args:
-            force_new: If True, discard any existing session and start fresh
-            
-        Returns:
-            dict with connection status and QR code info
-        """
+        self._get_setting = get_setting or (lambda k, d="": d)
+        self._set_setting = set_setting or (lambda d: None)
+
+        self._lock = threading.RLock()
+        self._cmd_queue: queue.Queue[_Command] = queue.Queue()
+        self._stop_event = threading.Event()
+        self._worker: threading.Thread | None = None
+
+        self._env_info = detect_available_browser()
+        self._state: dict[str, Any] = {
+            "connection_status": "disconnected",  # disconnected | launching | qr_ready | pairing_ready | authenticating | connected | reconnecting | session_expired | error
+            "session_status": "inactive",         # inactive | pending_qr | pending_pairing | active | expired | logged_out | error
+            "reconnection_status": "idle",        # idle | attempting | connected | failed
+            "connected": False,
+            "qr_data_url": None,
+            "qr_updated_at": None,
+            "qr_code_available": False,
+            "pairing_code": None,
+            "pairing_phone": None,
+            "connected_at": None,
+            "last_checked_at": None,
+            "last_error": None,
+            "browser_channel": None,
+            "browser_engine_ready": self._env_info["ready"],
+            "available_browsers": self._env_info["browsers"],
+            "playwright_installed": self._env_info["playwright_installed"],
+            "session_dir_exists": self.session_dir.exists(),
+            "session_has_data": any(self.session_dir.iterdir()) if self.session_dir.exists() else False,
+            "unofficial_notice": UNOFFICIAL_NOTICE,
+            "events": [],
+        }
+        self._add_event("info", "Gateway V28 initialized. WhatsApp session is currently disconnected.")
+
+    # ---------- State Helpers ----------
+
+    def _add_event(self, level: str, message: str) -> None:
+        with self._lock:
+            events = self._state["events"]
+            events.insert(0, {"ts": _utc_now(), "level": level, "message": message})
+            del events[50:]
+
+    def _set_state(self, **kwargs: Any) -> None:
+        with self._lock:
+            self._state.update(kwargs)
+            conn_status = self._state.get("connection_status")
+            self._state["connected"] = conn_status == "connected"
+            self._state["qr_code_available"] = bool(self._state.get("qr_data_url"))
+            self._state["last_checked_at"] = _utc_now()
+            self._state["session_has_data"] = self.session_dir.exists() and any(self.session_dir.iterdir())
+
+    def get_status(self, include_qr: bool = True) -> dict[str, Any]:
+        with self._lock:
+            snap = dict(self._state)
+            snap["events"] = list(self._state["events"])
+            snap["connected"] = snap.get("connection_status") == "connected"
+            if not include_qr:
+                snap["qr_data_url"] = None
+            return snap
+
+    def is_connected(self) -> bool:
+        with self._lock:
+            return self._state["connection_status"] == "connected"
+
+    def _setting(self, key: str, default: str = "") -> str:
         try:
-            from playwright.sync_api import sync_playwright
-            
-            pw = sync_playwright().start()
-            
-            headless = self.get_setting("wa_headless_browser", "false").lower() == "true"
-            
-            # Try system Chrome/Edge first (Playwright channel), fall back to bundled Chromium
-            channel = None
-            try:
-                self.browser = pw.chromium.launch(
-                    headless=headless,
-                    channel="chrome",
-                    args=[
-                        "--no-sandbox",
-                        "--disable-dev-shm-usage",
-                        "--disable-blink-features=AutomationControlled",
-                        "--window-size=1280,800",
-                    ],
-                )
-                channel = "chrome"
-            except Exception:
-                try:
-                    self.browser = pw.chromium.launch(
-                        headless=headless,
-                        channel="msedge",
-                        args=[
-                            "--no-sandbox",
-                            "--disable-dev-shm-usage",
-                            "--disable-blink-features=AutomationControlled",
-                            "--window-size=1280,800",
-                        ],
-                    )
-                    channel = "msedge"
-                except Exception:
-                    # Last resort: bundled Chromium (may not be installed)
-                    self.browser = pw.chromium.launch(
-                        headless=headless,
-                        args=[
-                            "--no-sandbox",
-                            "--disable-dev-shm-usage",
-                            "--disable-blink-features=AutomationControlled",
-                            "--window-size=1280,800",
-                        ],
-                    )
-            
-            logging.info(f"Browser launched via channel={channel}")
-            
-            context = self.browser.new_context(
-                viewport={"width": 1280, "height": 800},
-                user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-                locale="en-US",
-                # Persistent context state
-                storage_state=self.session_dir / "storage_state.json" if not force_new else None,
+            val = self._get_setting(key, default)
+            return default if val is None else str(val)
+        except Exception:
+            return default
+
+    # ---------- Worker Dispatch ----------
+
+    def _ensure_worker(self) -> None:
+        with self._lock:
+            if self._worker and self._worker.is_alive():
+                return
+            self._stop_event.clear()
+            self._worker = threading.Thread(
+                target=self._run_worker,
+                name="ND-WhatsAppWeb-Worker",
+                daemon=True,
             )
-            
-            self.page = context.new_page()
-            
-            # Navigate to WhatsApp Web
-            self.page.goto("https://web.whatsapp.com/", wait_until="domcontentloaded")
-            
-            # Wait for QR code or existing session
-            result = self._wait_for_login_state()
-            
-            if result.get("connected"):
-                self._connected = True
-                self._last_activity = datetime.now(timezone.utc)
-                self._save_session()
-                
-            pw.stop()
-            return result
-            
-        except Exception as e:
-            logging.error(f"WhatsApp Web connection failed: {e}")
-            if self.browser:
-                self.browser.close()
-                self.browser = None
-            return {"connected": False, "error": str(e)}
-    
-    def _wait_for_login_state(self) -> dict[str, Any]:
-        """Wait for either QR code to appear or existing session to be detected."""
-        timeout = 60  # seconds
-        start = time.monotonic()
-        
-        while time.monotonic() - start < timeout:
-            # Check for existing session (storage state restored)
-            try:
-                if self.page.locator("span[data-icon='chat']").first.is_visible():
-                    return {"connected": True, "session_restored": True}
-            except PlaywrightError:
-                pass
-            
-            # Check for QR code
-            qr_selectors = [
-                "img[alt*='QR']",
-                "canvas[aria-label*='QR']",
-                "div.qrcode",
-            ]
-            
-            for selector in qr_selectors:
-                try:
-                    if self.page.locator(selector).first.is_visible():
-                        return {
-                            "connected": False,
-                            "qr_code_available": True,
-                            "qr_selector": selector,
-                        }
-                except PlaywrightError:
-                    continue
-            
-            # Check if we're past the initial load and at the chat list
-            try:
-                chat_list = self.page.locator("div[role='navigation']")
-                if chat_list.first.is_visible():
-                    return {"connected": True, "session_restored": True}
-            except PlaywrightError:
-                pass
-            
-            time.sleep(1)
-        
-        return {"connected": False, "error": "Login timeout exceeded 60s"}
-    
-    def _save_session(self) -> None:
-        """Persist current browser session state for future restores."""
+            self._worker.start()
+
+    def _dispatch(self, action: str, payload: dict[str, Any] | None = None, timeout: float = 45.0) -> Any:
+        self._ensure_worker()
+        cmd = _Command(action=action, payload=payload or {})
+        self._cmd_queue.put(cmd)
+        if not cmd.event.wait(timeout=timeout):
+            raise TimeoutError(f"WhatsApp worker timed out waiting for '{action}'.")
+        if cmd.error:
+            raise RuntimeError(cmd.error)
+        return cmd.result
+
+    # ---------- Public Connection API ----------
+
+    def connect(self, force_new: bool = False) -> dict[str, Any]:
+        """Start real persistent WhatsApp Web browser session (non-blocking)."""
+        self._env_info = detect_available_browser()
+        self._set_state(
+            browser_engine_ready=self._env_info["ready"],
+            available_browsers=self._env_info["browsers"],
+            playwright_installed=self._env_info["playwright_installed"],
+        )
+        if not self._env_info["ready"]:
+            msg = (
+                "No supported browser engine available for real WhatsApp Web QR authentication. "
+                "Install Playwright and Google Chrome or Microsoft Edge on this host."
+            )
+            self._set_state(
+                connection_status="error",
+                session_status="error",
+                reconnection_status="failed",
+                last_error=msg,
+                qr_data_url=None,
+                pairing_code=None,
+            )
+            self._add_event("error", msg)
+            return self.get_status(include_qr=True)
+
+        with self._lock:
+            cur = self._state["connection_status"]
+            if not force_new and cur in ("connected", "launching", "qr_ready", "pairing_ready", "authenticating"):
+                return self.get_status(include_qr=True)
+
         try:
-            if self.page and self.browser:
-                state = self.page.context.storage_state(path=self.session_dir / "storage_state.json")
-                logging.info(f"WhatsApp session saved to {self.session_dir}/storage_state.json")
-        except Exception as e:
-            logging.debug(f"Could not save session state: {e}")
-    
-    # -------------------------------------------------------------------
-    # Message Sending (text)
-    # -------------------------------------------------------------------
-    
-    def send_message(self, to_digits: str, message: str) -> dict[str, Any]:
-        """Send a text message to a WhatsApp recipient.
-        
-        Args:
-            to_digits: Phone number in digits only (e.g., "916300805905")
-            message: Text message content
-            
-        Returns:
-            dict with send result status
+            self._set_setting({"wa_desired_connected": "true"})
+        except Exception:
+            pass
+
+        self._set_state(
+            connection_status="launching",
+            session_status="pending_qr",
+            reconnection_status="attempting",
+            last_error=None,
+            qr_data_url=None,
+            pairing_code=None,
+        )
+        self._add_event("info", "Starting persistent WhatsApp Web browser session...")
+        try:
+            self._dispatch("connect", {"force_new": bool(force_new)}, timeout=35.0)
+        except Exception as exc:
+            err = f"Failed to start WhatsApp Web session: {exc}"
+            self._set_state(
+                connection_status="error",
+                session_status="error",
+                reconnection_status="failed",
+                last_error=err,
+            )
+            self._add_event("error", err)
+        return self.get_status(include_qr=True)
+
+    def disconnect(self, clear_session: bool = False) -> dict[str, Any]:
+        """Close the active browser session cleanly and stop Playwright."""
+        try:
+            self._set_setting({"wa_desired_connected": "false"})
+        except Exception:
+            pass
+
+        with self._lock:
+            worker_alive = self._worker is not None and self._worker.is_alive()
+        if worker_alive:
+            try:
+                self._dispatch("disconnect", {"clear_session": clear_session}, timeout=20.0)
+            except Exception as exc:
+                self._add_event("warning", f"Disconnect warning: {exc}")
+        if clear_session:
+            self._clear_session_dir()
+        self._set_state(
+            connection_status="disconnected",
+            session_status="logged_out" if clear_session else "inactive",
+            reconnection_status="idle",
+            qr_data_url=None,
+            qr_updated_at=None,
+            pairing_code=None,
+            pairing_phone=None,
+            connected_at=None,
+            last_error=None,
+        )
+        self._add_event(
+            "info",
+            "WhatsApp session disconnected and local profile cleared."
+            if clear_session
+            else "WhatsApp session disconnected.",
+        )
+        return self.get_status(include_qr=False)
+
+    def heal_session(self) -> dict[str, Any]:
+        """Reload/recover the active WhatsApp Web session and return flat status dict."""
+        with self._lock:
+            worker_alive = self._worker is not None and self._worker.is_alive()
+        if not worker_alive:
+            self._add_event("info", "Auto-Solver starting fresh session...")
+            return self.connect(force_new=False)
+        self._add_event("info", "Auto-Solver refreshing live WhatsApp Web page...")
+        try:
+            self._dispatch("heal", timeout=25.0)
+        except Exception as exc:
+            self._add_event("warning", f"Auto-Solver recovery warning: {exc}")
+            return self.connect(force_new=False)
+        return self.get_status(include_qr=True)
+
+    def get_live_preview_png(self) -> bytes | None:
+        """Capture a live PNG screenshot of the active WhatsApp Web page."""
+        with self._lock:
+            worker_alive = self._worker is not None and self._worker.is_alive()
+        if not worker_alive:
+            return None
+        try:
+            return self._dispatch("preview", timeout=10.0)
+        except Exception:
+            return None
+
+    def request_pairing_code(self, phone: str) -> dict[str, Any]:
+        """Request a genuine 8-character pairing code from WhatsApp Web.
+
+        NEVER returns ok=True with an empty code or QR data.
         """
-        if not self.page or not self._connected:
-            return {"ok": False, "error": "whatsapp_not_connected", "error_code": "whatsapp_not_connected"}
-        
-        try:
-            # Navigate to new message screen
-            self.page.goto("https://web.whatsapp.com/", wait_until="domcontentloaded")
-            
-            # Focus search/chat input
-            self.page.keyboard.press("ctrl+shift+n")  # New chat
-            time.sleep(0.5)
-            
-            # Type recipient
-            recipient_input = self.page.locator("div[contenteditable='true'][data-tab='3']")
-            recipient_input.click()
-            self.page.keyboard.type(f"+{to_digits}", delay=50)
-            time.sleep(1)
-            
-            # Select first match (or exact match if only one)
-            matches = self.page.locator("span[title]").first
-            count = matches.count()
-            if count > 0:
-                # Try to find exact match
-                for i in range(min(count, 5)):
-                    title = matches.nth(i).get_attribute("title")
-                    if to_digits in title:
-                        matches.nth(i).click()
-                        break
-                else:
-                    # Just click the first match
-                    matches.first.click()
-            time.sleep(1)
-            
-            # Type message and send
-            msg_input = self.page.locator("div[contenteditable='true'][data-tab='10']")
-            msg_input.click()
-            self.page.keyboard.type(message, delay=50)
-            self.page.keyboard.press("enter")
-            
-            # Wait for message to appear in chat
-            time.sleep(2)
-            
-            # Verify message was sent
-            if self._message_in_chat(message):
-                return {
-                    "ok": True,
-                    "sent_at": datetime.now(timezone.utc).isoformat(),
-                    "status": "sent",
-                }
-            
+        digits = re.sub(r"\D+", "", str(phone or ""))
+        if not (7 <= len(digits) <= 15):
             return {
                 "ok": False,
-                "error": "message_not_sent",
-                "error_code": "send_failed",
+                "error": "invalid_phone",
+                "message": "Enter a valid phone number with country code (7-15 digits).",
+                "pairing_code": "",
             }
-            
-        except Exception as e:
-            logging.error(f"Text message send failed: {e}")
-            return {"ok": False, "error": str(e), "error_code": "send_failed"}
-    
-    def _message_in_chat(self, expected_text: str, timeout: int = 5) -> bool:
-        """Check if expected text appears in the chat area."""
-        start = time.monotonic()
-        while time.monotonic() - start < timeout:
-            try:
-                # Look for outgoing message bubbles with the text
-                messages = self.page.locator("div.message-out span").filter(has_text=expected_text)
-                if messages.count() > 0:
-                    return True
-                # Also check incoming messages from self
-                messages = self.page.locator("div.message-in.self span").filter(has_text=expected_text)
-                if messages.count() > 0:
-                    return True
-            except PlaywrightError:
-                pass
-            time.sleep(0.3)
-        return False
-    
-    # -------------------------------------------------------------------
-    # Document/Attachment Sending - Core Bug Fixes
-    # -------------------------------------------------------------------
-    
+        with self._lock:
+            worker_alive = self._worker is not None and self._worker.is_alive()
+            cur_status = self._state["connection_status"]
+        if not worker_alive or cur_status == "disconnected":
+            return {
+                "ok": False,
+                "error": "no_active_session",
+                "message": "No active WhatsApp Web session. Click 'Connect WhatsApp' first and wait for the login screen.",
+                "pairing_code": "",
+            }
+        if cur_status == "connected":
+            return {
+                "ok": False,
+                "error": "already_connected",
+                "message": "WhatsApp is already authenticated and connected.",
+                "pairing_code": "",
+            }
+        try:
+            res = self._dispatch("pairing_code", {"phone": digits}, timeout=45.0)
+            if not isinstance(res, dict):
+                return {"ok": False, "error": "pairing_failed", "message": "Unexpected pairing response.", "pairing_code": ""}
+            if res.get("ok") and not str(res.get("pairing_code", "")).strip():
+                return {
+                    "ok": False,
+                    "error": "empty_pairing_code",
+                    "message": "WhatsApp Web did not display a pairing code. Retry or use QR scan.",
+                    "pairing_code": "",
+                }
+            return res
+        except Exception as exc:
+            return {
+                "ok": False,
+                "error": "pairing_exception",
+                "message": f"Pairing code request failed: {exc}",
+                "pairing_code": "",
+            }
+
+    def send_message(self, recipient_digits: str, message: str) -> dict[str, Any]:
+        """Send a real WhatsApp text message through the authenticated browser session."""
+        if not self.is_connected():
+            return {
+                "ok": False,
+                "status": "failed",
+                "error_code": "whatsapp_not_connected",
+                "error": (
+                    "WhatsApp session is not connected. Open Dashboard -> WhatsApp Connection "
+                    "and authenticate with your real WhatsApp mobile QR scan or pairing code first."
+                ),
+            }
+        timeout = max(20.0, float(self._setting("wa_send_timeout_seconds", "35") or 35))
+        try:
+            return self._dispatch(
+                "send_message",
+                {"recipient": recipient_digits, "message": message},
+                timeout=timeout + 15.0,
+            )
+        except Exception as exc:
+            return {
+                "ok": False,
+                "status": "failed",
+                "error_code": "send_failed",
+                "error": str(exc),
+            }
+
     def send_document(
         self,
-        to_digits: str,
+        recipient_digits: str,
         file_path: str,
         caption: str = "",
-        filename: Optional[str] = None,
+        filename: str | None = None,
         media_kind: str = "document",
     ) -> dict[str, Any]:
-        """Send a document/attachment to WhatsApp with full bug fix implementation.
-        
-        This is the core method that implements all three critical bug fixes:
-        
-        **Bug 1 FIXED:** Closing the media preview alone NEVER means successful delivery.
-        Must confirm a new outgoing message bubble appears in the chat.
-        
-        **Bug 2 FIXED:** Controlled, state-aware retry logic. No duplicate sends.
-        Tracks send state, uses message bubble count delta as confirmation.
-        
-        **Bug 3 FIXED:** Multiple validated fallback methods for attachment input detection.
-        Priority: input[type="file"][accept="*"] → file_chooser menu → input[type="file"] last resort.
-        
-        Architecture:
-        1. File validation pipeline (MIME, extension, size, content checks)
-        2. Open WhatsApp Web new-attach flow
-        3. Select file via multiple fallback methods
-        4. Click Send button in preview overlay (dialog-scoped first)
-        5. Wait 30s for preview window, with 2 structured retries
-        6. Wait 40s total for message bubble confirmation
-        7. Report final status based on evidence, not assumptions
+        """Send a validated image or document attachment through the authenticated session.
+
+        Uses file_validation.py as the single validation source of truth.
+        Never reports 'sent' without outgoing message bubble confirmation.
         """
-        
-        if not self.page or not self._connected:
-            return {"ok": False, "error": "whatsapp_not_connected", "error_code": "whatsapp_not_connected"}
-        
-        # -----------------------------------------------------------------
-        # Step 1: File Validation Pipeline
-        # -----------------------------------------------------------------
-        validation = validate_attachment(file_path)
-        if not validation.valid:
+        if not self.is_connected():
             return {
                 "ok": False,
-                "error": validation.error_code or "invalid_attachment",
-                "error_code": validation.error_code or "invalid_attachment",
-                "message": validation.error_message or "Attachment validation failed",
-                "filename": validation.filename or Path(file_path).name,
-                "media_type": validation.media_kind,
                 "status": "failed",
+                "error_code": "whatsapp_not_connected",
+                "error": (
+                    "WhatsApp session is not connected. Connect WhatsApp before sending attachments."
+                ),
+                "filename": filename or Path(file_path).name,
+                "media_type": media_kind,
+                "states": {"file_selected": False, "file_attached": False, "preview_loaded": False, "send_attempted": False, "message_in_chat": False, "delivery_confirmed": False},
             }
-        
-        # Use provided filename or derived from path
-        if filename is None:
-            filename = validation.filename
-        if not filename:
-            filename = Path(file_path).name
-        
-        # -----------------------------------------------------------------
-        # Step 2: Open WhatsApp Web New Attachment Flow
-        # -----------------------------------------------------------------
-        try:
-            self.page.goto("https://web.whatsapp.com/", wait_until="domcontentloaded")
-            
-            # Wait for chat to be ready
-            if not self._wait_for_chat_ready(timeout=30):
-                return {
-                    "ok": False,
-                    "error": "whatsapp_not_ready",
-                    "error_code": "whatsapp_not_ready",
-                    "message": "WhatsApp Web not ready - could not find chat interface",
-                    "filename": filename,
-                    "status": "failed",
-                }
-            
-            # Open attachment menu
-            attach_clicked = self._click_attach_button()
-            if not attach_clicked:
-                return {
-                    "ok": False,
-                    "error": "attach_button_failed",
-                    "error_code": "attach_button_failed",
-                    "message": "Failed to open attachment menu",
-                    "filename": filename,
-                    "status": "failed",
-                }
-            
-            time.sleep(0.5)  # Brief pause for menu to animate
-            
-            # -----------------------------------------------------------------
-            # Step 3: Select File via Fallback Input Detection
-            # -----------------------------------------------------------------
-            file_selected = self._select_file(file_path, filename)
-            if not file_selected:
-                return {
-                    "ok": False,
-                    "error": "file_selection_failed",
-                    "error_code": "file_selection_failed",
-                    "message": "Failed to select attachment file",
-                    "filename": filename,
-                    "status": "failed",
-                }
-            
-            time.sleep(1)  # Wait for file to be processed/preview to appear
-            
-            # -----------------------------------------------------------------
-            # Step 4: Click Send Button in Preview Overlay
-            # -----------------------------------------------------------------
-            # CRITICAL: We must click Send in the preview overlay, NOT just close preview
-            # Bug 1 FIX: Closing preview alone must NEVER mean successful delivery
-            
-            send_clicked = self._click_send_in_preview(timeout=PREVIEW_DEADLINE_SECONDS)
-            
-            if not send_clicked:
-                # Failed to click Send - this is a genuine failure
-                return {
-                    "ok": False,
-                    "error": "send_button_failed",
-                    "error_code": "send_button_failed",
-                    "message": "Failed to click Send button in preview overlay",
-                    "filename": filename,
-                    "status": "failed",
-                }
-            
-            # -----------------------------------------------------------------
-            # Step 5: Structured Retry Logic (Bug 2 FIX)
-            # -----------------------------------------------------------------
-            # Controlled, state-aware retry logic that prevents duplicate sends.
-            # If first click succeeded but interface is slow to update, we retry
-            # with state tracking, not unconditional re-clicks.
-            
-            confirmation_result = self._wait_for_confirmation(
-                filename=filename,
-                preview_deadline=PREVIEW_DEADLINE_SECONDS,
-                confirmation_deadline=CONFIRMATION_DEADLINE_SECONDS,
-                max_retries=MAX_RETRIES,
-            )
-            
-            # -----------------------------------------------------------------
-            # Step 6: Report Final Status
-            # -----------------------------------------------------------------
-            return self._build_send_result(
-                confirmation_result=confirmation_result,
-                filename=filename,
-                media_kind=validation.media_kind,
-                sent_at=confirmation_result.get("sent_at"),
-            )
-            
-        except Exception as e:
-            logging.error(f"Document send failed with exception: {e}", exc_info=True)
+
+        p = Path(file_path)
+        if not p.is_file():
             return {
                 "ok": False,
-                "error": "document_send_failed",
-                "error_code": "document_send_failed",
-                "message": f"Unexpected error during document send: {e}",
-                "filename": filename,
                 "status": "failed",
+                "error_code": "file_not_found",
+                "error": f"Attachment file not found: {file_path}",
+                "filename": filename or p.name,
+                "media_type": media_kind,
                 "states": {},
             }
-    
-    # -----------------------------------------------------------------
-    # Helper: Wait for chat ready
-    # -----------------------------------------------------------------
-    
-    def _wait_for_chat_ready(self, timeout: int = 30) -> bool:
-        """Wait until WhatsApp Web chat interface is ready."""
-        start = time.monotonic()
-        while time.monotonic() - start < timeout:
-            try:
-                # Check for chat list or individual chat
-                self.page.locator("div[role='navigation']").first.wait_for(state="visible", timeout=3)
-                # Check for search/input field
-                self.page.locator("div[contenteditable='true'][data-tab='3']").first.wait_for(state="visible", timeout=3)
-                return True
-            except PlaywrightError:
-                time.sleep(0.5)
-        return False
-    
-    # -----------------------------------------------------------------
-    # Helper: Click Attach Button (Bug 3 FIX - fallback methods)
-    # -----------------------------------------------------------------
-    
-    def _click_attach_button(self) -> bool:
-        """Click the Attach button with validated fallback methods (Bug 3 FIX).
-        
-        Priority order for attach button detection:
-        1. [aria-label='Attach'] - Most reliable ARIA attribute
-        2. button[title='Attach'] - Title attribute fallback
-        3. button[data-testid='attach'] - Data test ID fallback
-        
-        Returns:
-            True if attach button was clicked successfully
-        """
-        for selector in ATTACH_BUTTON_SELECTORS:
-            try:
-                locator = self.page.locator(selector)
-                count = locator.count()
-                if count > 0 and locator.first.is_visible():
-                    # Scroll into view if needed
-                    locator.first.scroll_into_view_if_needed()
-                    locator.first.click()
-                    logging.info(f"Attach button clicked using selector: {selector}")
-                    return True
-            except PlaywrightError:
-                continue
-        
-        # Fallback: Try to find any button with 'Attach' in accessible name
+
         try:
-            attach_btn = self.page.get_by_role("button", name="Attach")
-            if attach_btn.is_visible():
-                attach_btn.click()
-                logging.info("Attach button clicked via role='button' name='Attach'")
-                return True
-        except PlaywrightError:
-            pass
-        
-        logging.warning("All attach button selectors failed")
-        return False
-    
-    # -----------------------------------------------------------------
-    # Helper: Select File via Fallback Input Detection (Bug 3 FIX)
-    # -----------------------------------------------------------------
-    
-    def _select_file(self, file_path: str, filename: str) -> bool:
-        """Select file using multiple validated fallback methods (Bug 3 FIX).
-        
-        Priority order for file input detection:
-        1. input[type="file"][accept="*"] - Preferred: file input with accept attribute
-        2. input[type="file"] (plain) - Fallback: plain file input
-        3. page.wait_for_file_chooser - Playwright protocol (most reliable)
-        4. Last resort: any input[type=file]
-        
-        Bug 3 FIX: WhatsApp Web can change its HTML structure, so we use multiple
-        validated methods rather than relying on a single selector.
-        
-        Returns:
-            True if file was successfully selected
-        """
-        from pathlib import Path
-        
-        # Method 1: input[type="file"][accept="*"]
-        try:
-            file_input = self.page.query_selector('input[type="file"][accept="*"]')
-            if file_input and file_input.is_visible():
-                # Use the OS file chooser dialog via Playwright
-                file_input.set_input_files(str(Path(file_path).resolve()))
-                logging.info(f"File selected via input[type='file'][accept='*']")
-                return True
-        except PlaywrightError:
-            pass
-        
-        # Method 2: input[type="file"] (plain)
-        try:
-            file_input = self.page.query_selector('input[type="file"]')
-            if file_input and file_input.is_visible():
-                file_input.set_input_files(str(Path(file_path).resolve()))
-                logging.info(f"File selected via input[type='file']")
-                return True
-        except PlaywrightError:
-            pass
-        
-        # Method 3: Use page.wait_for_file_chooser (Playwright protocol)
-        # This is the most reliable method - it waits for the native file dialog
-        try:
-            # Wait for the file chooser to appear after attach is clicked
-            file_chooser = self.page.wait_for_file_chooser(timeout=5000)
-            if file_chooser:
-                # Set the file through the chooser
-                file_chooser.set_files(str(Path(file_path).resolve()))
-                logging.info("File selected via wait_for_file_chooser protocol")
-                return True
-        except PlaywrightError:
-            pass
-        
-        # Method 4: Last resort - try to find any file input
-        try:
-            file_inputs = self.page.query_selector_all('input[type=file]')
-            for fi in file_inputs:
-                if fi.is_visible():
-                    fi.set_input_files(str(Path(file_path).resolve()))
-                    logging.info("File selected via last-resort input[type=file]")
-                    return True
-        except PlaywrightError:
-            pass
-        
-        logging.warning("All file selection methods failed")
-        return False
-    
-    # -----------------------------------------------------------------
-    # Helper: Click Send in Preview Overlay
-    # -----------------------------------------------------------------
-    
-    def _click_send_in_preview(self, timeout: int = 30) -> bool:
-        """Click the Send button in the preview overlay with 3-layer click logic.
-        
-        This implements the 3-layer Send button click logic that fixes Bug 2
-        (duplicate sending) and ensures reliable send button clicking even when
-        WhatsApp Web overlays interfere.
-        
-        Layer 1: Coordinate mouse click (primary) - finds bottom-rightmost visible Send button
-        Layer 2: Force click (secondary) - handles overlay wrappers
-        Layer 3: Direct DOM click (fallback) - JavaScript click on ancestor
-        
-        Also implements Bug 1 FIX: We track whether a new outgoing message appears,
-        NOT just whether the preview closed.
-        
-        Returns:
-            True if Send button was clicked (may not yet confirm delivery)
-        """
-        deadline = time.monotonic() + timeout
-        
-        retried = False
-        retry_count = 0
-        
-        while time.monotonic() < deadline:
-            # Find all potential Send buttons visible in the preview area
-            send_buttons = []
-            
-            for selector in SEND_BUTTON_PREVIEW_SELECTORS:
-                try:
-                    buttons = self.page.locator(selector)
-                    for i in range(buttons.count()):
-                        btn = buttons.nth(i)
-                        if btn.is_visible():
-                            # Check if this button is within the preview dialog/overlay
-                            try:
-                                # Quick check - if it has a parent dialog role, it's likely our preview
-                                parent = btn.evaluate("""el => el.closest('div[role="dialog"]')""")
-                                if parent:
-                                    send_buttons.append(btn)
-                            except:
-                                # If no parent dialog check, include it anyway
-                                send_buttons.append(btn)
-                except PlaywrightError:
-                    continue
-            
-            # Remove duplicates while preserving order
-            seen = set()
-            unique_buttons = []
-            for btn in send_buttons:
-                btn_id = id(btn)  # Use object identity
-                if btn_id not in seen:
-                    seen.add(btn_id)
-                    unique_buttons.append(btn)
-            
-            if not unique_buttons:
-                # No Send buttons found yet, wait and try again
-                time.sleep(0.5)
-                continue
-            
-            # Layer 1: Coordinate mouse click (primary)
-            # Find the bottom-rightmost visible Send button
-            primary_btn = None
-            primary_y = -1
-            
-            for btn in unique_buttons:
-                try:
-                    box = btn.bbox()
-                    if box and box["y"] > primary_y:
-                        primary_y = box["y"]
-                        primary_btn = btn
-                except:
-                    pass
-            
-            if primary_btn:
-                try:
-                    # Move mouse to button center and click
-                    primary_btn.scroll_into_view_if_needed()
-                    cx = primary_btn.bbox()["x"] + primary_btn.bbox()["width"] / 2
-                    cy = primary_btn.bbox()["y"] + primary_btn.bbox()["height"] / 2
-                    self.page.mouse.move(cx, cy)
-                    self.page.mouse.click(cx, cy)
-                    logging.info("Layer 1: Coordinate mouse click on Send button")
-                    return True  # Layer 1 succeeded
-                except PlaywrightError:
-                    pass
-            
-            # Layer 2: Force click (secondary) - if not already retried
-            if not retried:
-                retried = True
-                for btn in unique_buttons:
-                    try:
-                        btn.click(force=True, timeout=2000)
-                        logging.info("Layer 2: Force click on Send button")
-                        return True
-                    except PlaywrightError:
-                        continue
-            
-            # Layer 3: Direct DOM Click (fallback)
-            # Evaluate JavaScript to click the button/role=button ancestor
-            try:
-                dom_result = self.page.evaluate("""() => {
-                    // Find buttons or elements with role=button
-                    const candidates = Array.from(document.querySelectorAll('button, [role="button"]'));
-                    
-                    for (const el of candidates) {
-                        // Check if this element or its parent is a Send/confirm button
-                        const text = (el.innerText || el.textContent || '').trim();
-                        const role = el.getAttribute('role');
-                        
-                        // Look for Send button text or confirmation actions
-                        if (text.includes('Send') || 
-                            text.includes('send') ||
-                            role === 'menuitem' ||
-                            el.type === 'submit') {
-                            // Click it
-                            el.click();
-                            return 'clicked_' + text.substring(0, 20);
-                        }
-                    }
-                    return 'no_candidate_found';
-                }""")
-                
-                if dom_result and 'clicked' in str(dom_result):
-                    logging.info(f"Layer 3: DOM click on Send button ({dom_result})")
-                    return True
-            except PlaywrightError:
-                pass
-            
-            # If we get here, try again after a short delay
-            if time.monotonic() < deadline - 3.0:
-                time.sleep(1.0)
-        
-        # Timeout exceeded without successfully clicking Send
-        logging.warning(f"Send button click timed out after {timeout}s")
-        return False
-    
-    # -----------------------------------------------------------------
-    # Helper: Wait for Confirmation (Bug 2 FIX - state-aware retry)
-    # -----------------------------------------------------------------
-    
-    def _wait_for_confirmation(
-        self,
-        filename: str,
-        preview_deadline: int,
-        confirmation_deadline: int,
-        max_retries: int,
-    ) -> dict[str, Any]:
-        """Wait for message bubble confirmation with state-aware retry logic (Bug 2 FIX).
-        
-        This implements the controlled, state-aware retry logic that fixes Bug 2:
-        - No unconditional re-clicks of Send button
-        - Tracks send state between retries
-        - Uses message bubble count delta as confirmation
-        - No Enter key pressed unconditionally
-        
-        The retry logic works as follows:
-        1. First, check if a new outgoing message appeared within preview_deadline
-        2. If preview still open and we haven't retried yet, click Send again (once)
-        3. If still stuck after first retry, wait near the confirmation deadline
-        4. Final check at confirmation_deadline
-        
-        Returns:
-            dict with confirmation result including:
-            - ok: whether send was confirmed
-            - status: "sent", "sent_unconfirmed", or "failed"
-            - message_id: if available
-            - sent_at: timestamp if sent
-        """
-        
-        # Capture baseline: count of outgoing messages before this send attempt
-        before_outgoing_count = self._count_outgoing_messages()
-        
-        # Phase 1: Preview window (preview_deadline seconds)
-        # During this window, we watch for:
-        # - Media preview closing (NOT = success per Bug 1 FIX)
-        # - New outgoing message bubble appearing (IS = success)
-        # - First controlled retry if needed
-        
-        retried = False
-        retry_ticks = 0
-        confirmed = False
-        sent_at = None
-        
-        confirmation_start = time.monotonic()
-        confirm_deadline = time.monotonic() + confirmation_deadline
-        
-        while time.monotonic() < confirm_deadline:
-            current_time = time.monotonic()
-            elapsed_since_confirmation_start = current_time - confirmation_start
-            
-            # Check: has a NEW outgoing message appeared? (Primary success criteria)
-            # Bug 1 FIX: Closing preview alone must NEVER mean successful delivery.
-            # We specifically check for NEW messages, not just preview close.
-            current_outgoing_count = self._count_outgoing_messages()
-            new_messages = current_outgoing_count - before_outgoing_count
-            
-            if new_messages > 0:
-                # SUCCESS: A new outgoing message bubble appeared!
-                confirmed = True
-                sent_at = datetime.now(timezone.utc).isoformat()
-                break
-            
-            # If we're past the preview deadline and haven't confirmed yet:
-            if elapsed_since_confirmation_start > preview_deadline and not retried:
-                # Bug 2 FIX: Controlled retry - only ONE retry, state-aware
-                retry_ticks += 1
-                retried = True
-                
-                # Click Send button again, but only once, and only if preview is still open
-                if self._has_media_preview(filename):
-                    # Force click Send to re-trigger the send flow
-                    send_success = self._click_send_in_preview(timeout=5.0)
-                    if send_success:
-                        # Immediately re-check after retry
-                        time.sleep(0.5)
-                        # Don't count this as a new message yet - give it time to render
-                        time.sleep(2.0)
-                    # If send didn't succeed, continue waiting
-                
-                # Second retry opportunity near the end of confirmation window
-                if retry_ticks >= 1 and elapsed_since_confirmation_start > confirmation_deadline - 5.0:
-                    # One more attempt if we're in the final 5 seconds
-                    if self._has_media_preview(filename):
-                        send_success = self._click_send_in_preview(timeout=3.0)
-                        if send_success:
-                            time.sleep(0.5)
-                            time.sleep(2.0)  # Wait for render
-            
-            # Wait before next check - shorter as we approach deadline
-            wait_time = min(0.5, max(0.1, (confirm_deadline - current_time) / 50))
-            time.sleep(wait_time)
-        
-        # Phase 2: Final determination based on what we observed
-        if confirmed:
-            # A new message bubble was confirmed
-            message_id = self._extract_message_id(filename)
-            return {
-                "ok": True,
-                "status": "sent",
-                "message_id": message_id,
-                "sent_at": sent_at,
-                "filename": filename,
-                "preview_closed_observed": False,  # Explicitly false per Bug 1 FIX
-            }
-        
-        # Check if preview closed without confirmation (Bug 1 FIX awareness)
-        preview_closed = self._has_media_preview(filename)
-        
-        if preview_closed and not confirmed:
-            # Preview closed but no message bubble confirmed - uncertain status
-            return {
-                "ok": True,
-                "status": "sent_unconfirmed",
-                "message_id": None,
-                "sent_at": None,
-                "filename": filename,
-                "note": "Preview closed - message may take extra time to render. Check WhatsApp chat manually.",
-                "preview_closed_observed": True,
-            }
-        
-        # True failure - neither message nor confirmed send
-        return {
-            "ok": False,
-            "status": "failed",
-            "message_id": None,
-            "sent_at": None,
-            "filename": filename,
-            "note": "Attachment send not confirmed within verification window",
-            "preview_closed_observed": self._has_media_preview(filename),
-        }
-    
-    # -----------------------------------------------------------------
-    # Helper: Count outgoing messages in chat
-    # -----------------------------------------------------------------
-    
-    def _count_outgoing_messages(self) -> int:
-        """Count the number of outgoing message bubbles in the WhatsApp chat."""
-        try:
-            # Selector for outgoing messages (my sent messages)
-            messages = self.page.locator("div.message-out")
-            return messages.count()
-        except PlaywrightError:
-            return 0
-    
-    # -----------------------------------------------------------------
-    # Helper: Check if media preview is open
-    # -----------------------------------------------------------------
-    
-    def _has_media_preview(self, filename: str = "") -> bool:
-        """Check if the media preview/attachment preview is still open.
-        
-        Returns True if the preview UI is still visible, False if it has closed.
-        This is informational only - per Bug 1 FIX, preview close alone does NOT
-        mean successful delivery.
-        """
-        try:
-            # Look for preview overlay indicators
-            preview_selectors = [
-                "div[data-preview='true']",
-                "div.media-preview",
-                "div[role='dialog']:has(.attachment)",
-                "span[data-icon='clip']",  # clip attachment icon often visible when preview open
-            ]
-            
-            for selector in preview_selectors:
-                try:
-                    locator = self.page.locator(selector)
-                    if locator.first.is_visible(timeout=2000):
-                        return True
-                except PlaywrightError:
-                    continue
-            
-            # Alternative: check if attach button is still enabled/available
-            # (if preview closed, attach may reappear)
-            try:
-                attach_btn = self.page.locator("[aria-label='Attach']")
-                if attach_btn.count() > 0:
-                    # Check if it's in the "selected state" or "idle state"
-                    # This is a heuristic - if attach is present and not grayed out,
-                    # preview might still be open
-                    return True
-            except PlaywrightError:
-                pass
-            
-            return False
-        except Exception:
-            return False
-    
-    # -----------------------------------------------------------------
-    # Helper: Extract message ID from chat
-    # -----------------------------------------------------------------
-    
-    def _extract_message_id(self, filename: str) -> Optional[str]:
-        """Extract message ID from the most recent outgoing message."""
-        try:
-            # Look for message ID in the most recent outgoing bubble
-            # WhatsApp may embed data attributes or we can use text-based matching
-            messages = self.page.locator("div.message-out")
-            count = messages.count()
-            
-            if count > 0:
-                # Get the last (most recent) outgoing message
-                last_msg = messages.nth(count - 1)
-                
-                # Try to extract any ID or reference
-                # WhatsApp sometimes adds data-id or similar
-                msg_id = last_msg.get_attribute("data-id") or last_msg.get_attribute("data-testid")
-                
-                if msg_id:
-                    return msg_id
-                
-                # Fallback: use filename as identifier since we don't have native ID
-                return f"msg_{filename.replace('.', '_')}_{int(time.time())}"
-            
-        except PlaywrightError:
-            pass
-        
-        return f"msg_{int(time.time())}"
-    
-    # -----------------------------------------------------------------
-    # Helper: Build Send Result
-    # -----------------------------------------------------------------
-    
-    def _build_send_result(self, confirmation_result: dict[str, Any], filename: str, 
-                          media_kind: str, sent_at: Optional[str]) -> dict[str, Any]:
-        """Build the final send result dictionary based on confirmation evidence."""
-        
-        ok = confirmation_result.get("ok", False)
-        status = confirmation_result.get("status", "failed")
-        message_id = confirmation_result.get("message_id")
-        note = confirmation_result.get("note", "")
-        preview_closed = confirmation_result.get("preview_closed_observed", False)
-        
-        # Build result based on status
-        if status == "sent":
-            return {
-                "ok": True,
-                "status": "sent",
-                "message_id": message_id,
-                "filename": filename,
-                "media_type": media_kind,
-                "sent_at": sent_at,
-                "message": "Attachment sent successfully confirmed by WhatsApp Web",
-                "states": {
-                    "file_selected": True,
-                    "uploaded": True,
-                    "preview_closed": preview_closed,
-                    "send_attempted": True,
-                    "message_in_chat": True,
-                },
-            }
-        
-        elif status == "sent_unconfirmed":
-            return {
-                "ok": True,
-                "status": "sent_unconfirmed",
-                "message_id": None,
-                "filename": filename,
-                "media_type": media_kind,
-                "sent_at": None,
-                "message": note or "Preview closed - message may take extra time to render",
-                "states": {
-                    "file_selected": True,
-                    "uploaded": True,
-                    "preview_closed": True,
-                    "send_attempted": True,
-                    "message_in_chat": False,
-                },
-                "diagnostic_screenshot": f"last_doc_error_{int(time.time())}.png",
-            }
-        
-        else:  # failed
+            raw_bytes = p.read_bytes()
+        except OSError as exc:
             return {
                 "ok": False,
                 "status": "failed",
-                "error_code": "document_not_sent",
-                "error": note or f"Attachment '{filename}' was NOT confirmed as sent",
-                "filename": filename,
+                "error_code": "file_read_error",
+                "error": f"Could not read attachment: {exc}",
+                "filename": filename or p.name,
                 "media_type": media_kind,
-                "sent_at": None,
-                "message": note or "Attachment delivery failed - not confirmed",
-                "states": {
-                    "file_selected": True,
-                    "uploaded": True,
-                    "preview_closed": preview_closed,
-                    "send_attempted": True,
-                    "message_in_chat": False,
+                "states": {},
+            }
+
+        effective_name = filename or p.name
+        validated, err_code, err_msg = _fv_validate_attachment(effective_name, raw_bytes)
+        if err_code or validated is None:
+            return {
+                "ok": False,
+                "status": "failed",
+                "error_code": err_code or "invalid_attachment",
+                "error": err_msg or "Attachment validation failed.",
+                "filename": effective_name,
+                "media_type": media_kind,
+                "states": {},
+            }
+
+        actual_kind = validated.media_kind or media_kind
+        timeout = max(35.0, float(self._setting("wa_send_timeout_seconds", "35") or 35))
+        try:
+            return self._dispatch(
+                "send_document",
+                {
+                    "recipient": recipient_digits,
+                    "file_path": str(p.resolve()),
+                    "caption": caption or "",
+                    "filename": validated.filename,
+                    "media_kind": actual_kind,
                 },
-                "diagnostic_screenshot": f"last_doc_error_{int(time.time())}.png",
-            }
-    
-    # -----------------------------------------------------------------
-    # Disconnect / Shutdown
-    # -----------------------------------------------------------------
-    
-    def disconnect(self, clear_session: bool = False) -> dict[str, Any]:
-        """Disconnect from WhatsApp Web and clean up resources.
-        
-        Args:
-            clear_session: If True, clear all stored session data (logout)
-            
-        Returns:
-            dict with disconnection status
-        """
-        try:
-            self._connected = False
-            
-            if clear_session:
-                # Clear all session data
-                if self.session_dir.exists():
-                    shutil.rmtree(self.session_dir, ignore_errors=True)
-                # Close browser
-                if self.browser:
-                    self.browser.close()
-                    self.browser = None
-                self.page = None
-                return {"ok": True, "session_cleared": True, "disconnected": True}
-            
-            # Just disconnect - keep session for future auto-resume
-            if self.browser:
-                # Just close the page, keep browser alive
-                if self.page:
-                    self.page.close()
-                    self.page = None
-            
-            return {"ok": True, "disconnected": True}
-            
-        except Exception as e:
-            logging.error(f"Disconnect error: {e}")
-            return {"ok": False, "error": str(e)}
-    
-    # -----------------------------------------------------------------
-    # Auto-Solve / Heal Session
-    # -----------------------------------------------------------------
-    
-    def heal_session(self) -> dict[str, Any]:
-        """Attempt to heal/recover an existing WhatsApp Web session.
-        
-        If a browser page exists, refreshes and re-checks state.
-        Otherwise attempts a fresh connect (non-force) to restore session.
-        
-        Returns:
-            dict with healing status and current connection state
-        """
-        try:
-            if self.page:
-                try:
-                    self.page.reload(wait_until="domcontentloaded")
-                    self.page.wait_for_timeout(2000)
-                except PlaywrightError:
-                    pass
-                status = self.get_status()
-                return {
-                    "ok": True,
-                    "healed": True,
-                    "message": "Session refreshed and re-checked.",
-                    "whatsapp": status,
-                }
-            
-            # No active page; attempt a non-force connect to restore session
-            result = self.connect(force_new=False)
-            if result.get("connected"):
-                self._connected = True
-                self._last_activity = datetime.now(timezone.utc)
-                self._save_session()
-            
+                timeout=timeout + PREVIEW_DEADLINE_SECONDS + CONFIRMATION_DEADLINE_SECONDS + 15.0,
+            )
+        except Exception as exc:
             return {
-                "ok": True,
-                "healed": True,
-                "message": "Session recovery attempted.",
-                "whatsapp": result,
+                "ok": False,
+                "status": "failed",
+                "error_code": "document_send_failed",
+                "error": str(exc),
+                "filename": validated.filename,
+                "media_type": actual_kind,
+                "states": {"file_selected": True, "send_attempted": False, "message_in_chat": False, "delivery_confirmed": False},
             }
-            
-        except Exception as e:
-            logging.error(f"Heal session failed: {e}")
-            return {"ok": False, "error": str(e), "healed": False}
-    
-    # -----------------------------------------------------------------
-    # Live Preview Screenshot
-    # -----------------------------------------------------------------
-    
-    def get_live_preview_png(self) -> Optional[bytes]:
-        """Capture a live screenshot of the active WhatsApp Web page.
-        
-        Returns:
-            PNG bytes if a page is active, None otherwise.
-        """
-        try:
-            if not self.page:
-                return None
-            png = self.page.screenshot(full_page=False)
-            return png
-        except Exception as e:
-            logging.error(f"Live preview capture failed: {e}")
-            return None
-    
-    # -----------------------------------------------------------------
-    # Pairing Code (Phone Number Login)
-    # -----------------------------------------------------------------
-    
-    def request_pairing_code(self, phone: str) -> dict[str, Any]:
-        """Request a WhatsApp pairing code for phone-number-based login.
-        
-        This requires an active browser session on web.whatsapp.com to
-        retrieve the real pairing code. Returns the code for the user to
-        enter on their phone.
-        
-        Args:
-            phone: WhatsApp number with country code (digits only)
-            
-        Returns:
-            dict with pairing_code if successful
-        """
-        try:
-            if not self.page:
-                return {
-                    "ok": False,
-                    "error": "no_active_session",
-                    "message": "No active WhatsApp Web session. Connect WhatsApp first.",
-                }
-            
-            # Navigate to the linked-devices pairing flow
+
+    def shutdown(self) -> None:
+        """Cleanly terminate browser context and Playwright driver on app exit."""
+        self._stop_event.set()
+        with self._lock:
+            alive = self._worker is not None and self._worker.is_alive()
+        if alive:
             try:
-                self.page.goto("https://web.whatsapp.com/", wait_until="domcontentloaded")
-            except PlaywrightError:
+                self._dispatch("disconnect", {"clear_session": False}, timeout=10.0)
+            except Exception:
                 pass
-            
-            # Look for pairing code UI or QR to trigger pairing
-            qr_selectors = ["img[alt*='QR']", "canvas[aria-label*='QR']", "div.qrcode"]
-            qr_visible = False
-            for selector in qr_selectors:
+
+    def _clear_session_dir(self) -> None:
+        try:
+            if self.session_dir.exists():
+                for child in self.session_dir.iterdir():
+                    if child.is_dir():
+                        shutil.rmtree(child, ignore_errors=True)
+                    else:
+                        child.unlink(missing_ok=True)
+        except Exception as exc:
+            self._add_event("warning", f"Could not fully clear session folder: {exc}")
+
+    # ---------- Dedicated Playwright Worker Thread ----------
+
+    def _pick_browser_channel(self) -> str | None:
+        preferred = (self._setting("wa_browser_channel", "auto") or "auto").strip().lower()
+        available = [b["channel"] for b in self._env_info.get("browsers", [])]
+        if preferred in ("chrome", "msedge") and preferred in available:
+            return preferred
+        if preferred == "chromium" and "chromium" in available:
+            return None
+        if "chrome" in available:
+            return "chrome"
+        if "msedge" in available:
+            return "msedge"
+        return None
+
+    def _run_worker(self) -> None:
+        from playwright.sync_api import sync_playwright
+
+        pw = None
+        context = None
+        page = None
+        last_poll = 0.0
+
+        def close_browser() -> None:
+            nonlocal context, page, pw
+            try:
+                if context is not None:
+                    context.close()
+            except Exception:
+                pass
+            context = None
+            page = None
+            try:
+                if pw is not None:
+                    pw.stop()
+            except Exception:
+                pass
+            pw = None
+
+        def open_browser(force_new: bool = False) -> None:
+            nonlocal pw, context, page
+            if not force_new and context is not None and page is not None and not page.is_closed():
+                return
+            close_browser()
+            if force_new:
+                self._clear_session_dir()
+            self.session_dir.mkdir(parents=True, exist_ok=True)
+            channel = self._pick_browser_channel()
+            # Match settings key 'wa_headless' (default True)
+            headless_setting = (self._setting("wa_headless", "true") or "true").strip().lower()
+            headless = headless_setting in ("1", "true", "yes")
+
+            pw = sync_playwright().start()
+            launch_kwargs: dict[str, Any] = {
+                "user_data_dir": str(self.session_dir),
+                "headless": headless,
+                "args": [
+                    "--no-sandbox",
+                    "--disable-setuid-sandbox",
+                    "--disable-dev-shm-usage",
+                    "--disable-gpu",
+                    "--disable-blink-features=AutomationControlled",
+                ],
+                "viewport": {"width": 1280, "height": 860},
+                "user_agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/131.0.0.0 Safari/537.36"
+                ),
+            }
+            if channel:
+                launch_kwargs["channel"] = channel
+
+            context = pw.chromium.launch_persistent_context(**launch_kwargs)
+            page = context.pages[0] if context.pages else context.new_page()
+            self._set_state(
+                browser_channel=channel or "chromium",
+                connection_status="launching",
+                session_status="pending_qr",
+                reconnection_status="attempting",
+                last_error=None,
+                qr_data_url=None,
+                pairing_code=None,
+            )
+            self._add_event(
+                "info",
+                f"Browser ({channel or 'chromium'}, headless={headless}) launched. Loading web.whatsapp.com...",
+            )
+            page.goto("https://web.whatsapp.com", wait_until="domcontentloaded", timeout=45000)
+
+        def is_authenticated() -> bool:
+            if page is None or page.is_closed():
+                return False
+            auth_selectors = [
+                "#pane-side",
+                '[data-testid="chat-list"]',
+                '[aria-label="Chat list"]',
+                'span[data-icon="chat"]',
+                'div[contenteditable="true"][data-tab="3"]',
+            ]
+            for sel in auth_selectors:
                 try:
-                    if self.page.locator(selector).first.is_visible(timeout=3000):
-                        qr_visible = True
-                        break
-                except PlaywrightError:
+                    loc = page.locator(sel)
+                    if loc.count() > 0 and loc.first.is_visible(timeout=400):
+                        return True
+                except Exception:
                     continue
-            
-            if qr_visible:
-                # Pairing code is derived from the QR/session state; surface it via status
-                status = self.get_status(include_qr=True)
-                return {
-                    "ok": True,
-                    "pairing_code": status.get("pairing_code", ""),
-                    "message": "Pairing code ready. Use Link with phone number on your device.",
-                    "qr_available": qr_visible,
-                }
-            
-            return {
-                "ok": False,
-                "error": "pairing_unavailable",
-                "message": "Could not retrieve pairing code. Ensure QR screen is loaded first.",
-            }
-            
-        except Exception as e:
-            logging.error(f"Request pairing code failed: {e}")
-            return {"ok": False, "error": str(e), "pairing_code": ""}
-    
-    # -----------------------------------------------------------------
-    # Get Status
-    # -----------------------------------------------------------------
-    
-    def get_status(self, include_qr: bool = False) -> dict[str, Any]:
-        """Get current WhatsApp connection status.
-        
-        Args:
-            include_qr: If True, include QR code information if not connected
-            
-        Returns:
-            dict with connection status information
-        """
-        if not self.page:
-            return {
-                "connection_status": "disconnected",
-                "session_status": "none",
-                "connected": False,
-                "browser_channel": "Not Found",
-                "reconnection_status": "idle",
-                "connected_at": None,
-                "last_error": None,
-                "available_browsers": [],
-                "qr_code_available": False,
-                "unofficial_notice": "Using unofficial WhatsApp Web prototype",
-            }
-        
-        try:
-            # Check if we can find chat indicators
-            chat_indicator = self.page.locator("span[data-icon='chat']").first
-            chat_visible = chat_indicator.is_visible(timeout=3000) if chat_indicator else False
-            
-            if chat_visible or self._count_outgoing_messages() > 0:
-                connected_at = datetime.now(timezone.utc).isoformat() if chat_visible else None
-                return {
-                    "connection_status": "connected",
-                    "session_status": "active",
-                    "connected": True,
-                    "browser_channel": "Chrome",
-                    "reconnection_status": "idle",
-                    "connected_at": connected_at,
-                    "last_error": None,
-                    "qr_code_available": False,
-                    "unofficial_notice": "Using unofficial WhatsApp Web prototype",
-                }
-            
-            # Check for QR code
-            qr_selectors = ["img[alt*='QR']", "canvas[aria-label*='QR']", "div.qrcode"]
-            qr_visible = False
-            for selector in qr_selectors:
-                try:
-                    if self.page.locator(selector).first.is_visible(timeout=2000):
-                        qr_visible = True
-                        break
-                except PlaywrightError:
-                    continue
-            
-            return {
-                "connection_status": "scanning" if not qr_visible else "qr_available",
-                "session_status": "pending_qr" if not qr_visible else "qr_scanned",
-                "connected": False,
-                "browser_channel": "Chrome",
-                "reconnection_status": "idle",
-                "connected_at": None,
-                "last_error": None,
-                "qr_code_available": qr_visible,
-                "unofficial_notice": "Using unofficial WhatsApp Web prototype",
-            }
-            
-        except Exception as e:
-            return {
-                "connection_status": "error",
-                "session_status": "error",
-                "connected": False,
-                "browser_channel": "Not Found",
-                "reconnection_status": "idle",
-                "connected_at": None,
-                "last_error": str(e),
-                "qr_code_available": False,
-                "unofficial_notice": "Using unofficial WhatsApp Web prototype",
-            }
+            return False
 
-    # ============================================================
-    # V27 TRAINING AI MODE METHODS
-    # ============================================================
+        def save_diag_screenshot(name: str = "last_doc_error.png") -> str | None:
+            if page is None or page.is_closed():
+                return None
+            try:
+                RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+                out = RUNTIME_DIR / name
+                page.screenshot(path=str(out), timeout=5000)
+                return str(out)
+            except Exception:
+                return None
 
-    def start_training_session(self, session_type: str = "general") -> dict[str, Any]:
-        """Start a V27 training session to learn from user interactions.
+        def inspect_page() -> None:
+            nonlocal page
+            if page is None or page.is_closed():
+                with self._lock:
+                    was_active = self._state["connection_status"] not in ("disconnected", "error")
+                if was_active:
+                    self._set_state(
+                        connection_status="error",
+                        session_status="error",
+                        reconnection_status="failed",
+                        last_error="WhatsApp Web browser window closed unexpectedly.",
+                        qr_data_url=None,
+                        pairing_code=None,
+                    )
+                    self._add_event("error", "Browser window closed unexpectedly.")
+                return
+            try:
+                # 1. Strict live authentication check (NO historical message count!)
+                if is_authenticated():
+                    with self._lock:
+                        was_connected = self._state["connection_status"] == "connected"
+                        connected_at = self._state["connected_at"] or _utc_now()
+                    self._set_state(
+                        connection_status="connected",
+                        session_status="active",
+                        reconnection_status="connected",
+                        qr_data_url=None,
+                        qr_updated_at=None,
+                        pairing_code=None,
+                        connected_at=connected_at,
+                        last_error=None,
+                    )
+                    if not was_connected:
+                        self._add_event("success", "Real WhatsApp Web session authenticated and connected.")
+                    return
 
-        Records the current send attempt details for later learning analysis.
-        Works in both message and attachment training tracks.
+                # 2. Check if QR expired / reload prompt visible
+                reload_btn = page.locator(
+                    '[data-testid="refresh-large"], button:has-text("Reload QR"), span:has-text("Click to reload QR")'
+                )
+                if reload_btn.count() > 0:
+                    try:
+                        if reload_btn.first.is_visible(timeout=300):
+                            self._set_state(
+                                connection_status="session_expired",
+                                session_status="expired",
+                                reconnection_status="idle",
+                                qr_data_url=None,
+                            )
+                            self._add_event("warning", "QR code expired on WhatsApp Web. Requesting a fresh QR code...")
+                            try:
+                                reload_btn.first.click(timeout=2000)
+                            except Exception:
+                                pass
+                            return
+                    except Exception:
+                        pass
 
-        Args:
-            session_type: "message", "attachment", or "general"
+                # 3. Capture real QR canvas PNG (never fake)
+                qr_selectors = [
+                    "div[data-ref] canvas",
+                    'canvas[aria-label*="Scan" i]',
+                    'canvas[aria-label*="QR" i]',
+                    "canvas",
+                ]
+                qr_bytes = None
+                for sel in qr_selectors:
+                    try:
+                        loc = page.locator(sel)
+                        if loc.count() > 0:
+                            el = loc.first
+                            box = el.bounding_box()
+                            if box and box["width"] >= 140 and box["height"] >= 140 and el.is_visible(timeout=500):
+                                qr_bytes = el.screenshot(type="png", timeout=5000)
+                                break
+                    except Exception:
+                        continue
 
-        Returns:
-            dict with training session start confirmation
-        """
-        try:
-            training_record = {
-                "session_id": f"train_{int(time.time())}_{session_type}",
-                "session_type": session_type,
-                "start_time": datetime.now(timezone.utc).isoformat(),
-                "training_mode": TRAINING_MODE,
-                "separate_tracks": SEPARATE_MESSAGE_ATTACHMENT_TRAINING,
-                "learning_rate": LEARNING_RATE,
-                "status": "started",
-            }
+                if qr_bytes:
+                    data_url = "data:image/png;base64," + base64.b64encode(qr_bytes).decode("ascii")
+                    with self._lock:
+                        changed = self._state["qr_data_url"] != data_url
+                    if changed:
+                        self._set_state(
+                            connection_status="qr_ready",
+                            session_status="pending_qr",
+                            reconnection_status="idle",
+                            qr_data_url=data_url,
+                            qr_updated_at=_utc_now(),
+                            connected_at=None,
+                            last_error=None,
+                        )
+                        self._add_event(
+                            "info",
+                            "Live QR code captured from web.whatsapp.com. Scan with WhatsApp -> Linked Devices.",
+                        )
+                    return
 
-            # Persist training session start
-            training_file = TRAINING_LOG_DIR / f"session_{training_record['session_id']}.json"
-            with open(training_file, 'w') as f:
-                json.dump(training_record, f, indent=2)
+                # 4. If previously connected and markers vanished, mark reconnecting
+                with self._lock:
+                    cur_status = self._state["connection_status"]
+                if cur_status == "connected":
+                    self._set_state(
+                        connection_status="reconnecting",
+                        session_status="pending_qr",
+                        reconnection_status="attempting",
+                    )
+                    self._add_event("warning", "WhatsApp Web session disconnected; attempting to re-verify...")
 
-            logging.info(f"V27 Training session started: {session_type} mode, training={TRAINING_MODE}")
-
-            return {
-                "ok": True,
-                "session_id": training_record['session_id'],
-                "message": f"Training session started in {session_type} mode",
-                "status": "started",
-            }
-
-        except Exception as e:
-            logging.error(f"Failed to start training session: {e}")
-            return {
-                "ok": False,
-                "error": str(e),
-                "message": "Failed to start training session",
-                "status": "error",
-            }
-
-    def record_training_feedback(self, session_id: str, success: bool,
-                                 user_guidance: str = "",
-                                 attachment_type: str = "",
-                                 message_text: str = "") -> dict[str, Any]:
-        """Record user feedback for V27 training learning.
-
-        This is the core learning mechanism - when user provides guidance
-        (especially when system was "stuck"), the system records it for
-        future improvement.
-
-        Args:
-            session_id: The training session ID
-            success: Whether the send was successful
-            user_guidance: User's description of what they did/clicked
-            attachment_type: Type of attachment (pdf, png, docx, etc.)
-            message_text: Text of the message sent
-
-        Returns:
-            dict with training feedback recording result
-        """
-        try:
-            # Load existing training data
-            training_data_file = TRAINING_LOG_DIR / "training_data.json"
-
-            if training_data_file.exists():
-                with open(training_data_file, 'r') as f:
-                    all_training = json.load(f)
-            else:
-                all_training = []
-
-            # Create training entry
-            entry = {
-                "entry_id": f"entry_{int(time.time())}",
-                "session_id": session_id,
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-                "success": success,
-                "user_guidance": user_guidance,
-                "attachment_type": attachment_type,
-                "message_text": message_text,
-                "learning_applied": False,
-            }
-
-            all_training.append(entry)
-
-            # Keep only recent entries (limit size)
-            max_entries = 1000
-            if len(all_training) > max_entries:
-                all_training = all_training[-max_entries:]
-
-            # Persist updated training data
-            with open(training_data_file, 'w') as f:
-                json.dump(all_training, f, indent=2)
-
-            # Apply learning if user guidance provided and system is in learning mode
-            if user_guidance and TRAINING_MODE and LEARNING_RATE > 0:
-                self._apply_learning(user_guidance, entry)
-
-            guidance_preview = user_guidance[:50] if user_guidance else "none"
-            logging.info(f"V27 Training feedback recorded: success={success}, guidance='{guidance_preview}...'")
-
-            return {
-                "ok": True,
-                "entry_recorded": True,
-                "total_entries": len(all_training),
-                "message": "Training feedback recorded successfully",
-            }
-
-        except Exception as e:
-            logging.error(f"Failed to record training feedback: {e}")
-            return {
-                "ok": False,
-                "error": str(e),
-                "message": "Failed to record training feedback",
-            }
-
-    def _apply_learning(self, user_guidance: str, entry: dict) -> None:
-        """Apply learned insights from user guidance.
-
-        Simple learning heuristics based on common user corrections:
-        - If user mentions specific attachment type, note it
-        - If user mentions specific button/click, note selector preference
-        - If user mentions timing, adjust timings
-        """
-        try:
-            learning_notes = []
-
-            # Parse common guidance patterns
-            guidance_lower = user_guidance.lower()
-
-            if any(kw in guidance_lower for kw in ["attach", "file", "pdf", "image", "photo"]):
-                learning_notes.append("user_interacts_with_attachments")
-
-            if any(kw in guidance_lower for kw in ["send", "button", "click", "try again"]):
-                learning_notes.append("user_initiates_retry")
-
-            if any(kw in guidance_lower for kw in ["wait", "timeout", "slow"]):
-                learning_notes.append("user_notices_timing")
-
-            if any(kw in guidance_lower for kw in ["preview", "full", "screen"]):
-                learning_notes.append("user_requests_full_preview")
-
-            if learning_notes:
-                # Store learning note for this entry
-                entry["learning_applied"] = True
-                entry["learned_heuristics"] = learning_notes
-
-                # In a full ML implementation, this would update model weights
-                # For V27, we just log and remember patterns
-                logging.info(f"V27 Learning applied: {learning_notes}")
-
-        except Exception as e:
-            logging.debug(f"Learning application error (non-critical): {e}")
-
-    def check_training_insights(self, attachment_type: str = "",
-                               message_type: str = "") -> dict[str, Any]:
-        """Check V27 training insights and patterns.
-
-        Analyzes recorded training data to provide insights about:
-        - Most successful attachment types
-        - Common failure patterns
-        - User guidance patterns that work
-        - Timing adjustments needed
-
-        Args:
-            attachment_type: Filter by specific attachment type
-            message_type: Filter by message category
-
-        Returns:
-            dict with training insights
-        """
-        try:
-            training_data_file = TRAINING_LOG_DIR / "training_data.json"
-
-            if not training_data_file.exists():
-                return {
-                    "ok": True,
-                    "insights": "No training data yet - start sending with training mode enabled",
-                    "entries_analyzed": 0,
-                }
-
-            with open(training_data_file, 'r') as f:
-                all_training = json.load(f)
-
-            # Filter entries
-            filtered = all_training
-            if attachment_type:
-                filtered = [e for e in filtered if e.get("attachment_type") == attachment_type]
-            if message_type:
-                filtered = [e for e in filtered if e.get("message_text", "").startswith(message_type[:20])]
-
-            entries_analyzed = len(filtered)
-
-            if entries_analyzed == 0:
-                return {
-                    "ok": True,
-                    "insights": "No training data matching filters",
-                    "entries_analyzed": 0,
-                }
-
-            # Analyze success rates
-            successful = [e for e in filtered if e.get("success")]
-            failed = [e for e in filtered if not e.get("success")]
-
-            insights = {
-                "entries_analyzed": entries_analyzed,
-                "success_rate": len(successful) / entries_analyzed if entries_analyzed > 0 else 0,
-                "common_attachment_types": {},
-                "common_message_patterns": {},
-                "effective_user_guidance": [],
-                "suggested_adjustments": [],
-            }
-
-            # Count attachment type successes
-            attachment_success = {}
-            for e in successful:
-                at = e.get("attachment_type", "unknown")
-                attachment_success[at] = attachment_success.get(at, 0) + 1
-
-            # Count message pattern successes
-            message_success = {}
-            for e in successful:
-                mt = e.get("message_text", "")[:30]  # first 30 chars
-                message_success[mt] = message_success.get(mt, 0) + 1
-
-            insights["common_attachment_types"] = {
-                k: v / len(successful) if successful else 0
-                for k, v in sorted(attachment_success.items(), key=lambda x: x[1], reverse=True)
-            }
-
-            insights["common_message_patterns"] = {
-                k: v / len(successful) if successful else 0
-                for k, v in sorted(message_success.items(), key=lambda x: x[1], reverse=True)[:5]
-            }
-
-            # Collect effective user guidance
-            effective_guidance = []
-            for e in filtered:
-                if e.get("user_guidance"):
-                    effective_guidance.append({
-                        "guidance": e["user_guidance"][:80],
-                        "success": e["success"],
-                    })
-
-            insights["effective_user_guidance"] = effective_guidance[:10]  # top 10
-
-            # Suggested adjustments based on patterns
-            suggested = []
-
-            if attachment_success:
-                best_type = max(attachment_success, key=attachment_success.get)
-                suggested.append(f"Consider {best_type} attachments have highest success rate")
-
-            if not successful and failed:
-                # All failed - suggest timing or selector adjustments
-                suggested.append("All attempts failed - consider adjusting send timings or checking WhatsApp Web connectivity")
-
-            insights["suggested_adjustments"] = suggested
-
-            logging.info(f"V27 Training insights analyzed: {entries_analyzed} entries, {insights['success_rate']*100:.1f}% success rate")
-
-            return {
-                "ok": True,
-                "insights": insights,
-                "entries_analyzed": entries_analyzed,
-            }
-
-        except Exception as e:
-            logging.error(f"Failed to check training insights: {e}")
-            return {
-                "ok": False,
-                "error": str(e),
-                "insights": "Could not analyze training data",
-                "entries_analyzed": 0,
-            }
-
-    def queue_offline_training(self, training_data: dict[str, Any]) -> dict[str, Any]:
-        """Queue training data for offline/background processing (V27).
-
-        When OFFLINE_TRAINING_MANAGEMENT is enabled, training data is queued
-        and processed when the system reconnects, even if the desktop is shut down.
-        This allows the API to manage training remotely.
-
-        Args:
-            training_data: The training data to queue
-
-        Returns:
-            dict with queuing result
-        """
-        try:
-            if not OFFLINE_TRAINING_MANAGEMENT:
-                # If offline training management is disabled, just record normally
-                return self.record_training_feedback(
-                    session_id=training_data.get("session_id", "unknown"),
-                    success=training_data.get("success", False),
-                    user_guidance=training_data.get("user_guidance", ""),
-                    attachment_type=training_data.get("attachment_type", ""),
-                    message_text=training_data.get("message_text", ""),
+            except Exception as exc:
+                self._set_state(
+                    connection_status="error",
+                    session_status="error",
+                    reconnection_status="failed",
+                    last_error=f"Session monitor error: {exc}",
                 )
 
-            # Queue training data for offline processing
-            queue_file = TRAINING_LOG_DIR / f"offline_queue_{int(time.time())}.json"
+        def do_pairing_code(phone_digits: str) -> dict[str, Any]:
+            nonlocal page
+            if page is None or page.is_closed():
+                return {"ok": False, "error": "browser_closed", "message": "Browser session is closed.", "pairing_code": ""}
+            if is_authenticated():
+                return {"ok": False, "error": "already_connected", "message": "WhatsApp is already connected.", "pairing_code": ""}
 
-            # Add metadata
-            training_data["queued_at"] = datetime.now(timezone.utc).isoformat()
-            training_data["queue_status"] = "pending"
-            training_data["queue_purpose"] = "offline_training_processing"
+            try:
+                # 1. Click "Link with phone number" button
+                link_selectors = [
+                    'span:has-text("Link with phone number")',
+                    'button:has-text("Link with phone number")',
+                    'div[role="button"]:has-text("Link with phone number")',
+                    'span:has-text("Log in with phone number")',
+                    'button:has-text("Log in with phone number")',
+                ]
+                clicked_link = False
+                for sel in link_selectors:
+                    loc = page.locator(sel)
+                    if loc.count() > 0:
+                        try:
+                            if loc.first.is_visible(timeout=1500):
+                                loc.first.click(timeout=3000)
+                                clicked_link = True
+                                break
+                        except Exception:
+                            continue
 
-            with open(queue_file, 'w') as f:
-                json.dump(training_data, f, indent=2)
+                # Check if phone input is already visible (user clicked it earlier)
+                phone_input_sel = 'input[aria-label*="phone" i], input[type="tel"], input[aria-label*="Type your phone" i]'
+                if not clicked_link and page.locator(phone_input_sel).count() == 0:
+                    return {
+                        "ok": False,
+                        "error": "pairing_option_not_found",
+                        "message": "WhatsApp Web did not show 'Link with phone number'. Ensure the login/QR screen is visible or use QR login.",
+                        "pairing_code": "",
+                    }
 
-            # Also record it normally
-            self.record_training_feedback(
-                session_id=training_data.get("session_id", "unknown"),
-                success=training_data.get("success", False),
-                user_guidance=training_data.get("user_guidance", ""),
-                attachment_type=training_data.get("attachment_type", ""),
-                message_text=training_data.get("message_text", ""),
-            )
+                time.sleep(0.8)
+                # 2. Fill phone number
+                inp = page.locator(phone_input_sel).first
+                if not inp.is_visible(timeout=5000):
+                    return {
+                        "ok": False,
+                        "error": "phone_input_not_found",
+                        "message": "Could not locate phone number input on WhatsApp Web pairing screen.",
+                        "pairing_code": "",
+                    }
+                inp.click()
+                # Clear existing country code/value and type full +digits
+                page.keyboard.press("Control+A")
+                page.keyboard.press("Backspace")
+                inp.fill(f"+{phone_digits}")
+                time.sleep(0.4)
 
-            logging.info(f"V27 Offline training queued: {queue_file.name}")
+                # 3. Click Next button
+                next_selectors = [
+                    'button:has-text("Next")',
+                    'div[role="button"]:has-text("Next")',
+                ]
+                next_clicked = False
+                for sel in next_selectors:
+                    loc = page.locator(sel)
+                    if loc.count() > 0:
+                        try:
+                            if loc.first.is_visible(timeout=2000):
+                                loc.first.click(timeout=3000)
+                                next_clicked = True
+                                break
+                        except Exception:
+                            continue
+                if not next_clicked:
+                    page.keyboard.press("Enter")
 
-            return {
-                "ok": True,
-                "queued": True,
-                "queue_file": queue_file.name,
-                "message": "Training data queued for offline processing",
-                "queue_status": "pending",
-            }
+                # 4. Wait for real 8-character pairing code from DOM
+                deadline = time.monotonic() + PAIRING_TIMEOUT_SECONDS
+                code_found = ""
+                while time.monotonic() < deadline:
+                    if is_authenticated():
+                        return {"ok": False, "error": "already_connected", "message": "WhatsApp authenticated.", "pairing_code": ""}
+                    try:
+                        # Preferred: explicit data-link-code attribute if WhatsApp exposes it
+                        el = page.locator("[data-link-code]")
+                        if el.count() > 0:
+                            attr = (el.first.get_attribute("data-link-code") or "").strip()
+                            if attr:
+                                cleaned = attr.replace(",", "").replace(" ", "").upper()
+                                if len(cleaned) == 8:
+                                    code_found = f"{cleaned[:4]}-{cleaned[4:]}"
+                                    break
+                        # Fallback: structured container text matching 8-char code format
+                        body_text = page.locator('div[aria-label*="Enter code" i], div[data-testid="link-device-phone-number-code-screen"]').first.inner_text(timeout=1000)
+                        m = _PAIRING_CODE_RE.search(body_text or "")
+                        if m:
+                            raw_code = re.sub(r"[-\s]", "", m.group(1)).upper()
+                            if len(raw_code) == 8:
+                                code_found = f"{raw_code[:4]}-{raw_code[4:]}"
+                                break
+                    except Exception:
+                        pass
+                    time.sleep(0.8)
 
-        except Exception as e:
-            logging.error(f"Failed to queue offline training: {e}")
-            return {
-                "ok": False,
-                "error": str(e),
-                "message": "Failed to queue offline training",
-            }
+                if not code_found:
+                    return {
+                        "ok": False,
+                        "error": "pairing_code_timeout",
+                        "message": "WhatsApp Web did not return a pairing code in time. Verify your phone number includes country code or use QR scan.",
+                        "pairing_code": "",
+                    }
 
-    def process_pending_offline_training(self) -> dict[str, Any]:
-        """Process pending offline training data (V27).
+                self._set_state(
+                    connection_status="pairing_ready",
+                    session_status="pending_pairing",
+                    pairing_code=code_found,
+                    pairing_phone=f"+{phone_digits}",
+                    last_error=None,
+                )
+                self._add_event("info", f"Real pairing code received for +{phone_digits}. Enter it on your phone.")
+                return {
+                    "ok": True,
+                    "pairing_code": code_found,
+                    "phone": f"+{phone_digits}",
+                    "message": "Enter this real pairing code in WhatsApp -> Linked Devices -> Link with phone number instead.",
+                }
+            except Exception as exc:
+                return {
+                    "ok": False,
+                    "error": "pairing_failed",
+                    "message": f"Pairing flow failed: {exc}",
+                    "pairing_code": "",
+                }
 
-        Should be called when the system reconnects after being shut down.
-        Processes all queued training data from the persistence period.
+        def count_outgoing_bubbles() -> int:
+            if page is None or page.is_closed():
+                return 0
+            try:
+                return page.locator("div.message-out, [data-testid='msg-container']").count()
+            except Exception:
+                return 0
 
-        Returns:
-            dict with processing result
-        """
-        try:
-            pending_files = TRAINING_LOG_DIR.glob("offline_queue_*.json")
+        def open_chat(recipient: str, text: str = "", timeout_ms: int = 35000) -> tuple[bool, str | None, str | None]:
+            """Navigate to recipient chat via send URL and wait for composer or invalid alert."""
+            assert page is not None
+            qs = f"phone={recipient}"
+            if text:
+                qs += f"&text={urllib.parse.quote(text, safe='')}"
+            url = f"https://web.whatsapp.com/send?{qs}"
+            page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+            deadline = time.monotonic() + (timeout_ms / 1000.0)
+            invalid_selectors = [
+                'div:has-text("Phone number shared via url is invalid")',
+                'div:has-text("isn\'t on WhatsApp")',
+            ]
+            composer_selectors = [
+                'div[contenteditable="true"][data-tab="10"]',
+                'footer div[contenteditable="true"]',
+            ]
+            while time.monotonic() < deadline:
+                for inv in invalid_selectors:
+                    try:
+                        loc = page.locator(inv)
+                        if loc.count() > 0 and loc.first.is_visible(timeout=200):
+                            try:
+                                page.locator('button:has-text("OK")').first.click(timeout=1500)
+                            except Exception:
+                                pass
+                            return False, "invalid_recipient", f"Phone number +{recipient} is invalid or not registered on WhatsApp."
+                    except Exception:
+                        continue
+                for sel in composer_selectors:
+                    try:
+                        comp = page.locator(sel)
+                        if comp.count() > 0 and comp.first.is_visible(timeout=300):
+                            return True, None, None
+                    except Exception:
+                        continue
+                time.sleep(0.5)
+            return False, "chat_load_timeout", "Timed out waiting for WhatsApp Web chat composer."
 
-            total_processed = 0
-            total_failed = 0
+        def do_send_message(recipient: str, body: str) -> dict[str, Any]:
+            if page is None or page.is_closed():
+                return {"ok": False, "status": "failed", "error_code": "browser_closed", "error": "WhatsApp Web browser window is closed."}
+            timeout_ms = int(float(self._setting("wa_send_timeout_seconds", "35") or 35) * 1000)
+            try:
+                ok_chat, err_code, err_msg = open_chat(recipient, text=body, timeout_ms=timeout_ms)
+                if not ok_chat:
+                    return {"ok": False, "status": "failed", "error_code": err_code or "chat_load_failed", "error": err_msg or "Failed to open chat."}
 
-            for queue_file in pending_files:
+                before_cnt = count_outgoing_bubbles()
+                send_btn_selectors = [
+                    'button[aria-label="Send"]',
+                    '[data-testid="compose-btn-send"]',
+                    'span[data-icon="send"]',
+                ]
+                clicked_send = False
+                for sel in send_btn_selectors:
+                    try:
+                        btn = page.locator(sel)
+                        if btn.count() > 0 and btn.first.is_visible(timeout=1500):
+                            btn.first.click(timeout=4000)
+                            clicked_send = True
+                            break
+                    except Exception:
+                        continue
+                if not clicked_send:
+                    comp = page.locator('div[contenteditable="true"][data-tab="10"], footer div[contenteditable="true"]').first
+                    comp.focus()
+                    page.keyboard.press("Enter")
+
+                # Wait for outgoing bubble delta
+                confirm_deadline = time.monotonic() + 12.0
+                while time.monotonic() < confirm_deadline:
+                    if count_outgoing_bubbles() > before_cnt:
+                        sent_at = _utc_now()
+                        self._add_event("success", f"Message sent and confirmed in chat to +{recipient}.")
+                        return {"ok": True, "status": "sent", "sent_at": sent_at}
+                    time.sleep(0.5)
+
+                self._add_event("warning", f"Message submitted to +{recipient} but outgoing bubble was not confirmed.")
+                return {
+                    "ok": False,
+                    "uncertain": True,
+                    "status": "sent_unconfirmed",
+                    "error_code": "sent_unconfirmed",
+                    "error": "Message submitted to WhatsApp Web, but outgoing chat bubble was not confirmed.",
+                }
+            except Exception as exc:
+                return {"ok": False, "status": "failed", "error_code": "send_exception", "error": f"WhatsApp Web send error: {exc}"}
+
+        def has_active_preview_overlay() -> bool:
+            if page is None or page.is_closed():
+                return False
+            selectors = [
+                'div[aria-label*="Add a caption" i]',
+                'div[role="textbox"][aria-label*="caption" i]',
+                '[data-testid="media-caption-input-container"]',
+                'div[data-animate-media-viewer="true"]',
+                'button[aria-label="Send"] span[data-icon="send"]',
+                'div[role="dialog"] button[aria-label="Send"]',
+            ]
+            for sel in selectors:
                 try:
-                    with open(queue_file, 'r') as f:
-                        training_data = json.load(f)
+                    loc = page.locator(sel)
+                    if loc.count() > 0 and loc.first.is_visible(timeout=250):
+                        return True
+                except Exception:
+                    continue
+            return False
 
-                    # Mark as being processed
-                    training_data["queue_status"] = "processing"
-                    training_data["processed_at"] = datetime.now(timezone.utc).isoformat()
+        def select_attachment_file(file_path: str, media_kind: str) -> bool:
+            """Attach file using hidden file inputs or expect_file_chooser registered BEFORE click."""
+            assert page is not None
+            resolved = str(Path(file_path).resolve())
 
-                    # Apply learning from this training data
-                    user_guidance = training_data.get("user_guidance", "")
-                    if user_guidance and TRAINING_MODE:
-                        self._apply_learning(user_guidance, {
-                            "session_id": training_data.get("session_id", "unknown"),
-                            "success": training_data.get("success", False),
-                            "user_guidance": user_guidance,
-                            "attachment_type": training_data.get("attachment_type", ""),
-                            "message_text": training_data.get("message_text", ""),
-                        })
-
-                    # Mark as completed
-                    training_data["queue_status"] = "completed"
-                    training_data["completed_at"] = datetime.now(timezone.utc).isoformat()
-
-                    # Remove processed queue file
-                    queue_file.unlink()
-
-                    total_processed += 1
-
-                except Exception as e:
-                    logging.error(f"Failed to process offline training queue file {queue_file}: {e}")
-                    total_failed += 1
-
-            # Clean up old training data beyond persistence TTL
-            self._cleanup_old_training_data()
-
-            logging.info(f"V27 Offline training processed: {total_processed} completed, {total_failed} failed")
-
-            return {
-                "ok": True,
-                "processed": total_processed,
-                "failed": total_failed,
-                "message": f"Processed {total_processed} offline training entries",
-            }
-
-        except Exception as e:
-            logging.error(f"Failed to process pending offline training: {e}")
-            return {
-                "ok": False,
-                "error": str(e),
-                "message": "Failed to process offline training",
-            }
-
-    def _cleanup_old_training_data(self) -> None:
-        """Clean up training data beyond the persistence TTL."""
-        try:
-            from datetime import timedelta
-
-            cutoff_time = datetime.now(timezone.utc) - timedelta(
-                hours=TRAINING_QUEUE_PERSISTENCE_HOURS
+            # 1. Try direct hidden <input type="file"> matching media_kind first (no OS dialog flakiness)
+            input_selectors = (
+                [
+                    'input[type="file"][accept*="image" i]',
+                    'input[type="file"][accept*="video" i]',
+                ]
+                if media_kind == "image"
+                else [
+                    'input[type="file"][accept="*"]',
+                    'input[type="file"]:not([accept*="image" i])',
+                ]
             )
-
-            # Remove old offline queue files
-            for queue_file in TRAINING_LOG_DIR.glob("offline_queue_*.json"):
+            for sel in input_selectors:
                 try:
-                    file_time = datetime.fromtimestamp(queue_file.stat().st_mtime)
-                    if file_time < cutoff_time:
-                        queue_file.unlink()
-                        logging.debug(f"Removed old offline training queue: {queue_file.name}")
+                    loc = page.locator(sel)
+                    if loc.count() > 0:
+                        loc.first.set_input_files(resolved, timeout=5000)
+                        return True
+                except Exception:
+                    continue
+
+            # 2. Open Attach menu and register expect_file_chooser BEFORE clicking menu item
+            attach_selectors = [
+                'button[aria-label="Attach"]',
+                'div[title="Attach"]',
+                'button[title="Attach"]',
+                'span[data-icon="plus"]',
+                'span[data-icon="clip"]',
+            ]
+            attach_clicked = False
+            for sel in attach_selectors:
+                try:
+                    loc = page.locator(sel)
+                    if loc.count() > 0 and loc.first.is_visible(timeout=1000):
+                        loc.first.click(timeout=3000)
+                        attach_clicked = True
+                        break
+                except Exception:
+                    continue
+
+            if not attach_clicked:
+                return False
+            time.sleep(0.5)
+
+            # Re-check hidden file inputs injected after opening Attach menu
+            for sel in input_selectors:
+                try:
+                    loc = page.locator(sel)
+                    if loc.count() > 0:
+                        loc.first.set_input_files(resolved, timeout=5000)
+                        return True
+                except Exception:
+                    continue
+
+            # Register file chooser listener BEFORE clicking menu item
+            menu_targets = (
+                ['li:has-text("Photos")', 'span:has-text("Photos & videos")', '[aria-label*="Photos" i]']
+                if media_kind == "image"
+                else ['li:has-text("Document")', 'span:has-text("Document")', '[aria-label*="Document" i]']
+            )
+            for m_sel in menu_targets:
+                try:
+                    btn = page.locator(m_sel)
+                    if btn.count() > 0 and btn.first.is_visible(timeout=1000):
+                        with page.expect_file_chooser(timeout=8000) as fc_info:
+                            btn.first.click(timeout=3000)
+                        fc_info.value.set_files(resolved)
+                        return True
+                except Exception:
+                    continue
+
+            # Last resort: any file input
+            try:
+                loc = page.locator('input[type="file"]')
+                if loc.count() > 0:
+                    loc.last.set_input_files(resolved, timeout=5000)
+                    return True
+            except Exception:
+                pass
+            return False
+
+        def click_preview_send() -> bool:
+            """3-layer Send button click using Playwright bounding_box()."""
+            assert page is not None
+            selectors = [
+                'div[role="dialog"] button[aria-label="Send"]',
+                'div[role="dialog"] [data-testid="send"]',
+                'div[data-animate-media-viewer="true"] button[aria-label="Send"]',
+                '[data-testid="compose-btn-send"]',
+                'div[aria-label="Send"]',
+                'button[aria-label="Send"]',
+            ]
+            # Layer 1: Coordinate click on bottom-rightmost visible Send button
+            candidates = []
+            for sel in selectors:
+                try:
+                    loc = page.locator(sel)
+                    for i in range(loc.count()):
+                        el = loc.nth(i)
+                        if el.is_visible(timeout=300):
+                            box = el.bounding_box()
+                            if box and box["width"] > 0 and box["height"] > 0:
+                                candidates.append((box["y"], box["x"], el, box))
+                except Exception:
+                    continue
+            if candidates:
+                candidates.sort(key=lambda t: (t[0], t[1]), reverse=True)
+                _, _, best_el, box = candidates[0]
+                try:
+                    cx = box["x"] + box["width"] / 2.0
+                    cy = box["y"] + box["height"] / 2.0
+                    page.mouse.click(cx, cy)
+                    return True
+                except Exception:
+                    pass
+                # Layer 2: Force click
+                try:
+                    best_el.click(force=True, timeout=3000)
+                    return True
                 except Exception:
                     pass
 
-            # Also clean up old session files beyond TTL
-            for session_file in TRAINING_LOG_DIR.glob("session_*.json"):
-                try:
-                    file_time = datetime.fromtimestamp(session_file.stat().st_mtime)
-                    if file_time < cutoff_time:
-                        session_file.unlink()
-                        logging.debug(f"Removed old training session: {session_file.name}")
-                except Exception:
-                    pass
+            # Layer 3: Direct DOM click fallback
+            try:
+                clicked = page.evaluate(
+                    """() => {
+                        const btns = Array.from(document.querySelectorAll('button[aria-label="Send"], [role="button"][aria-label="Send"], [data-testid="send"]'));
+                        for (const b of btns.reverse()) {
+                            const r = b.getBoundingClientRect();
+                            if (r.width > 0 && r.height > 0) {
+                                b.click();
+                                return true;
+                            }
+                        }
+                        return false;
+                    }"""
+                )
+                return bool(clicked)
+            except Exception:
+                return False
 
-        except Exception as e:
-            logging.debug(f"Training data cleanup error (non-critical): {e}")
+        def do_send_document(recipient: str, file_path: str, caption: str, filename: str, media_kind: str) -> dict[str, Any]:
+            states: dict[str, bool] = {
+                "file_selected": False,
+                "file_attached": False,
+                "preview_loaded": False,
+                "send_attempted": False,
+                "message_in_chat": False,
+                "delivery_confirmed": False,
+            }
+            if page is None or page.is_closed():
+                return {
+                    "ok": False,
+                    "status": "failed",
+                    "error_code": "browser_closed",
+                    "error": "WhatsApp Web browser window is closed.",
+                    "filename": filename,
+                    "media_type": media_kind,
+                    "states": states,
+                }
+            timeout_ms = int(float(self._setting("wa_send_timeout_seconds", "35") or 35) * 1000)
+            try:
+                # 1. Navigate to the ACTUAL recipient chat
+                ok_chat, err_code, err_msg = open_chat(recipient, text="", timeout_ms=timeout_ms)
+                if not ok_chat:
+                    return {
+                        "ok": False,
+                        "status": "failed",
+                        "error_code": err_code or "chat_load_failed",
+                        "error": err_msg or "Could not open recipient chat.",
+                        "filename": filename,
+                        "media_type": media_kind,
+                        "states": states,
+                        "diagnostic_screenshot": save_diag_screenshot(),
+                    }
+
+                before_cnt = count_outgoing_bubbles()
+
+                # 2. Select & attach file properly
+                states["file_selected"] = True
+                attached = select_attachment_file(file_path, media_kind)
+                if not attached:
+                    return {
+                        "ok": False,
+                        "status": "failed",
+                        "error_code": "file_selection_failed",
+                        "error": f"Failed to attach '{filename}' to WhatsApp Web.",
+                        "filename": filename,
+                        "media_type": media_kind,
+                        "states": states,
+                        "diagnostic_screenshot": save_diag_screenshot(),
+                    }
+                states["file_attached"] = True
+
+                # 3. Wait for preview overlay
+                prev_deadline = time.monotonic() + PREVIEW_DEADLINE_SECONDS
+                preview_visible = False
+                while time.monotonic() < prev_deadline:
+                    if has_active_preview_overlay():
+                        preview_visible = True
+                        break
+                    time.sleep(0.5)
+
+                if not preview_visible:
+                    return {
+                        "ok": False,
+                        "status": "failed",
+                        "error_code": "preview_timeout",
+                        "error": f"Media preview did not appear for '{filename}' within {PREVIEW_DEADLINE_SECONDS}s.",
+                        "filename": filename,
+                        "media_type": media_kind,
+                        "states": states,
+                        "diagnostic_screenshot": save_diag_screenshot(),
+                    }
+                states["preview_loaded"] = True
+
+                # 4. Type optional caption in preview caption box
+                if caption:
+                    for cap_sel in (
+                        'div[aria-label*="Add a caption" i]',
+                        'div[role="textbox"][aria-label*="caption" i]',
+                        '[data-testid="media-caption-input-container"] div[contenteditable="true"]',
+                    ):
+                        try:
+                            cap = page.locator(cap_sel).first
+                            if cap.is_visible(timeout=1500):
+                                cap.click()
+                                cap.fill(caption)
+                                break
+                        except Exception:
+                            continue
+
+                # 5. Click Send ONCE (controlled retry only if preview stays open)
+                if not click_preview_send():
+                    return {
+                        "ok": False,
+                        "status": "failed",
+                        "error_code": "send_button_failed",
+                        "error": f"Could not click Send button for '{filename}'.",
+                        "filename": filename,
+                        "media_type": media_kind,
+                        "states": states,
+                        "diagnostic_screenshot": save_diag_screenshot(),
+                    }
+                states["send_attempted"] = True
+
+                # 6. Wait for outgoing bubble confirmation (NEVER treat preview close alone as 'sent')
+                confirm_deadline = time.monotonic() + CONFIRMATION_DEADLINE_SECONDS
+                retried = False
+                confirmed = False
+                preview_closed_after_send = False
+                start_confirm = time.monotonic()
+
+                while time.monotonic() < confirm_deadline:
+                    if count_outgoing_bubbles() > before_cnt:
+                        confirmed = True
+                        break
+                    still_open = has_active_preview_overlay()
+                    if not still_open:
+                        preview_closed_after_send = True
+                    elif not retried and (time.monotonic() - start_confirm) > 12.0:
+                        # Single controlled retry ONLY if preview is STILL open
+                        retried = True
+                        click_preview_send()
+                    time.sleep(0.5)
+
+                if confirmed:
+                    states["message_in_chat"] = True
+                    states["delivery_confirmed"] = True
+                    sent_at = _utc_now()
+                    self._add_event("success", f"Attachment '{filename}' sent and confirmed in chat to +{recipient}.")
+                    return {
+                        "ok": True,
+                        "status": "sent",
+                        "sent_at": sent_at,
+                        "filename": filename,
+                        "media_type": media_kind,
+                        "states": states,
+                    }
+
+                if preview_closed_after_send:
+                    self._add_event("warning", f"Preview closed for '{filename}' to +{recipient}, but outgoing bubble not confirmed.")
+                    return {
+                        "ok": False,
+                        "uncertain": True,
+                        "status": "sent_unconfirmed",
+                        "error_code": "sent_unconfirmed",
+                        "error": "Media preview closed after Send, but no new outgoing message bubble was confirmed. Check WhatsApp chat before retrying.",
+                        "filename": filename,
+                        "media_type": media_kind,
+                        "states": states,
+                        "diagnostic_screenshot": save_diag_screenshot(),
+                    }
+
+                return {
+                    "ok": False,
+                    "status": "failed",
+                    "error_code": "document_not_sent",
+                    "error": f"Attachment '{filename}' was NOT confirmed as sent within verification window.",
+                    "filename": filename,
+                    "media_type": media_kind,
+                    "states": states,
+                    "diagnostic_screenshot": save_diag_screenshot(),
+                }
+            except Exception as exc:
+                return {
+                    "ok": False,
+                    "status": "failed",
+                    "error_code": "document_send_failed",
+                    "error": f"Attachment send error: {exc}",
+                    "filename": filename,
+                    "media_type": media_kind,
+                    "states": states,
+                    "diagnostic_screenshot": save_diag_screenshot(),
+                }
+
+        # ---------- Worker Loop ----------
+        while not self._stop_event.is_set():
+            try:
+                cmd = self._cmd_queue.get(timeout=0.5)
+            except queue.Empty:
+                cmd = None
+
+            if cmd is not None:
+                try:
+                    if cmd.action == "connect":
+                        open_browser(force_new=bool(cmd.payload.get("force_new")))
+                        cmd.result = True
+                    elif cmd.action == "disconnect":
+                        close_browser()
+                        cmd.result = True
+                        cmd.event.set()
+                        return
+                    elif cmd.action == "heal":
+                        if page is not None and not page.is_closed():
+                            page.reload(wait_until="domcontentloaded", timeout=30000)
+                            time.sleep(1.5)
+                            inspect_page()
+                        else:
+                            open_browser(force_new=False)
+                        cmd.result = True
+                    elif cmd.action == "preview":
+                        cmd.result = page.screenshot(full_page=False, timeout=5000) if (page is not None and not page.is_closed()) else None
+                    elif cmd.action == "pairing_code":
+                        cmd.result = do_pairing_code(cmd.payload["phone"])
+                    elif cmd.action == "send_message":
+                        cmd.result = do_send_message(cmd.payload["recipient"], cmd.payload["message"])
+                    elif cmd.action == "send_document":
+                        cmd.result = do_send_document(
+                            cmd.payload["recipient"],
+                            cmd.payload["file_path"],
+                            cmd.payload["caption"],
+                            cmd.payload["filename"],
+                            cmd.payload["media_kind"],
+                        )
+                    else:
+                        cmd.error = f"Unknown action: {cmd.action}"
+                except Exception as exc:
+                    cmd.error = str(exc)
+                    self._set_state(
+                        connection_status="error",
+                        session_status="error",
+                        reconnection_status="failed",
+                        last_error=str(exc),
+                    )
+                    self._add_event("error", f"Worker error ({cmd.action}): {exc}")
+                finally:
+                    cmd.event.set()
+
+            now = time.monotonic()
+            if context is not None and page is not None and (now - last_poll) >= 2.0:
+                last_poll = now
+                inspect_page()
+
+        close_browser()
+
+    # ---------- V27 Training Mode Helpers (Preserved) ----------
 
     def check_training_mode_status(self) -> dict[str, Any]:
-        """Check current V27 training mode status.
-
-        Returns quick status without full analysis - useful for UI display.
-
-        Returns:
-            dict with training mode status
-        """
         return {
             "ok": True,
             "training_mode": TRAINING_MODE,
@@ -1964,507 +1400,41 @@ class WhatsAppWebService:
             "learning_rate": LEARNING_RATE,
             "persistence_ttl_hours": TRAINING_QUEUE_PERSISTENCE_HOURS,
             "training_log_dir": str(TRAINING_LOG_DIR),
-            "status_message": "V27 Training AI is ACTIVE" if TRAINING_MODE else "V27 Training AI is INACTIVE (enable with ND_TRAINING_MODE=yes)",
         }
 
-
-    # ============================================================
-    # V27 FULL SCREEN PREVIEW METHODS
-    # ============================================================
-
-    def open_full_screen_preview(self, attachment_type: str = "document") -> dict[str, Any]:
-        """Open attachment preview in full screen mode (V27).
-
-        When this method is called, the preview is shown in full screen
-        for better visibility and user interaction.
-
-        Args:
-            attachment_type: Type of attachment ("document", "image", "auto")
-
-        Returns:
-            dict with full screen preview result
-        """
-        try:
-            # First, try to click the attachment preview to enter full screen
-            # Look for preview elements that can be expanded to full screen
-            full_screen_selectors = [
-                "div[role='dialog'] button[aria-label*='full screen' i]",
-                "button[aria-label*='fullscreen' i]",
-                "button[aria-label*='expand' i]",
-                "div[role='dialog'] button:has-text('Full Screen')",
-            ]
-
-            for selector in full_screen_selectors:
-                try:
-                    btn = self.page.locator(selector).first
-                    if btn.count() > 0 and btn.is_visible(timeout=2000):
-                        btn.click()
-                        logging.info(f"V27 Full screen preview opened: {attachment_type}")
-                        return {
-                            "ok": True,
-                            "mode": "full_screen",
-                            "message": f"Full screen preview opened for {attachment_type}",
-                        }
-                except PlaywrightError:
-                    continue
-
-            # If no explicit full screen button, check if we're already in preview
-            # and just note that preview is available
-            return {
-                "ok": True,
-                "mode": "preview_only",
-                "message": f"Preview available for {attachment_type} (full screen mode not supported by current UI)",
-            }
-
-        except Exception as e:
-            logging.error(f"Failed to open full screen preview: {e}")
-            return {
-                "ok": False,
-                "error": str(e),
-                "message": "Failed to open full screen preview",
-            }
-
-    def enter_full_screen_mode(self) -> dict[str, Any]:
-        """Enter full screen browsing mode for better attachment viewing (V27).
-
-        Uses browser-level full screen if available, or falls back to
-        maximizing the preview window.
-
-        Returns:
-            dict with full screen mode status
-        """
-        try:
-            # Try to trigger full screen via keyboard shortcut
-            # F11 is typically full screen in browsers
-            try:
-                self.page.keyboard.press("F11")
-                logging.info("V27 Entered browser full screen mode (F11)")
-                return {
-                    "ok": True,
-                    "mode": "browser_full_screen",
-                    "message": "Full screen mode enabled via keyboard shortcut",
-                }
-            except PlaywrightError:
-                pass
-
-            # If browser full screen not supported, return preview-only mode
-            return {
-                "ok": True,
-                "mode": "window_maximized",
-                "message": "Window maximized (full screen shortcut not available)",
-            }
-
-        except Exception as e:
-            logging.error(f"Failed to enter full screen mode: {e}")
-            return {
-                "ok": False,
-                "error": str(e),
-                "message": "Failed to enter full screen mode",
-            }
-
-    def close_full_screen_preview(self) -> dict[str, Any]:
-        """Close full screen preview and return to normal view (V27).
-
-        Returns:
-            dict with preview close result
-        """
-        try:
-            # Try to close via keyboard escape key
-            try:
-                self.page.keyboard.press("Escape")
-                logging.info("V27 Closed full screen preview (Escape key)")
-                return {
-                    "ok": True,
-                    "message": "Full screen preview closed via Escape key",
-                }
-            except PlaywrightError:
-                pass
-
-            # Try clicking close button if available
-            close_selectors = [
-                "button[aria-label*='close' i]",
-                "button:has-text('Close')",
-                "button:has-text('X')",
-            ]
-
-            for selector in close_selectors:
-                try:
-                    btn = self.page.locator(selector).first
-                    if btn.count() > 0 and btn.is_visible(timeout=1000):
-                        btn.click()
-                        return {
-                            "ok": True,
-                            "message": f"Full screen preview closed via {selector}",
-                        }
-                except PlaywrightError:
-                    continue
-
-            return {
-                "ok": True,
-                "message": "Full screen preview closed (no explicit close button found)",
-            }
-
-        except Exception as e:
-            logging.error(f"Failed to close full screen preview: {e}")
-            return {
-                "ok": False,
-                "error": str(e),
-                "message": "Failed to close full screen preview",
-            }
-
-    # ============================================================
-    # V27 STUCK DETECTION AND LEARNING METHODS
-    # ============================================================
-
-    def detect_stuck_state(self, session_id: str = "", timeout_seconds: int = 30) -> dict[str, Any]:
-        """Detect when the send operation is "stuck" and needs user guidance (V27).
-
-        This method checks the current state of the send operation and determines
-        if the system appears to be stuck (no progress after timeout). When stuck,
-        it returns detailed information so the user can provide guidance.
-
-        Args:
-            session_id: The current training session ID
-            timeout_seconds: How long to wait before considering it stuck
-
-        Returns:
-            dict with stuck detection result and guidance requirements
-        """
-        try:
-            # Check current state indicators
-            stuck_reasons = []
-
-            # Check if attachment preview is stuck (no progress)
-            # This is a placeholder - actual implementation would check
-            # message bubble count, preview state, etc.
-
-            # Check if send button is not responding
-            # Check if file selection is stuck
-
-            # If we have a session, check recent activity
-            if session_id:
-                session_file = TRAINING_LOG_DIR / f"session_{session_id}.json"
-                if session_file.exists():
-                    try:
-                        with open(session_file, 'r') as f:
-                            session_data = json.load(f)
-                        start_time = session_data.get("start_time", "")
-                        # Compare start time with now
-                        if start_time:
-                            from datetime import datetime, timezone
-                            start_dt = datetime.fromisoformat(start_time)
-                            elapsed = (datetime.now(timezone.utc) - start_dt).total_seconds()
-                            if elapsed > timeout_seconds * 2:
-                                stuck_reasons.append("No progress detected in current session")
-                    except Exception:
-                        pass
-
-            # If stuck reasons found, return guidance guidance info
-            if stuck_reasons:
-                return {
-                    "ok": False,
-                    "stuck": True,
-                    "reasons": stuck_reasons,
-                    "message": "Operation appears stuck - user guidance may be needed",
-                    "guidance_required": True,
-                    "suggested_guidance": [
-                        "Try clicking the Send button manually",
-                        "Check if attachment is actually selected",
-                        "Try waiting longer for processing",
-                        "Check WhatsApp Web connectivity",
-                    ],
-                }
-
-            return {
-                "ok": True,
-                "stuck": False,
-                "message": "Operation appears normal",
-                "guidance_required": False,
-            }
-
-        except Exception as e:
-            logging.error(f"Failed to detect stuck state: {e}")
-            return {
-                "ok": False,
-                "error": str(e),
-                "message": "Failed to detect stuck state",
-            }
-
-    def request_user_guidance(self, session_id: str, context: str = "") -> dict[str, Any]:
-        """Request user guidance when stuck (V27).
-
-        This method is called when the system detects it's stuck.
-        It returns the information the user needs to provide for learning.
-
-        Args:
-            session_id: Current training session ID
-            context: Context about what the system is trying to do
-
-        Returns:
-            dict with guidance request details
-        """
-        return {
-            "ok": True,
-            "guidance_requested": True,
+    def start_training_session(self, session_type: str = "general") -> dict[str, Any]:
+        TRAINING_LOG_DIR.mkdir(parents=True, exist_ok=True)
+        session_id = f"train_{int(time.time())}_{session_type}"
+        rec = {
             "session_id": session_id,
-            "context": context,
-            "description": "User guidance needed to continue training",
-            "questions": [
-                "What did you see on the screen?",
-                "What action did you take to fix this?",
-                "Was the attachment actually sent?",
-                "What should I try next time?",
-            ],
-            "message": "Please provide guidance so I can learn and improve",
+            "session_type": session_type,
+            "start_time": _utc_now(),
+            "training_mode": TRAINING_MODE,
+            "status": "started",
         }
+        (TRAINING_LOG_DIR / f"session_{session_id}.json").write_text(json.dumps(rec, indent=2), encoding="utf-8")
+        return {"ok": True, "session_id": session_id, "status": "started"}
 
-    def learn_from_stuck_fix(self, session_id: str, user_action: str,
-                            result: str = "success") -> dict[str, Any]:
-        """Learn from user's manual fix when system was stuck (V27).
-
-        This is the core learning mechanism - when the user provides guidance
-        on how to fix a stuck state, the system records it for future improvement.
-
-        Args:
-            session_id: The training session ID
-            user_action: What the user did to fix the issue
-            result: Outcome of the fix ("success", "failure", "pending")
-
-        Returns:
-            dict with learning from stuck fix result
-        """
-        try:
-            # Record the learning
-            result_record = self.record_training_feedback(
-                session_id=session_id,
-                success=(result == "success"),
-                user_guidance=f"User fixed stuck state by: {user_action}",
-                attachment_type="unknown",
-                message_text="",
-            )
-
-            # Update session with learning info
-            session_file = TRAINING_LOG_DIR / f"session_{session_id}.json"
-            if session_file.exists():
-                try:
-                    with open(session_file, 'r') as f:
-                        session_data = json.load(f)
-
-                    session_data["stuck_fixed_by_user"] = True
-                    session_data["user_action"] = user_action
-                    session_data["fix_result"] = result
-                    session_data["learning_applied"] = True
-
-                    with open(session_file, 'w') as f:
-                        json.dump(session_data, f, indent=2)
-
-                except Exception:
-                    pass
-
-            logging.info(f"V27 Learned from stuck fix: user_action='{user_action[:50]}...' result={result}")
-
-            return {
-                "ok": True,
-                "learning_recorded": True,
-                "session_id": session_id,
-                "user_action": user_action,
-                "result": result,
-                "message": "Learned from user's manual fix",
-            }
-
-        except Exception as e:
-            logging.error(f"Failed to learn from stuck fix: {e}")
-            return {
-                "ok": False,
-                "error": str(e),
-                "message": "Failed to learn from stuck fix",
-            }
-
-    # ============================================================
-    # V27 AUTO-TRAINING AND OFFLINE MANAGEMENT METHODS
-    # ============================================================
-
-    def auto_train_after_completion(self, send_result: dict[str, Any],
-                                   session_type: str = "general") -> dict[str, Any]:
-        """Auto-train after a successful send (V27).
-
-        When AUTO_TRAIN_AFTER_COMPLETION is enabled, this method automatically
-        records the send result for learning and updates training insights.
-
-        Args:
-            send_result: The result dict from a send operation
-            session_type: Type of training session ("message", "attachment", "general")
-
-        Returns:
-            dict with auto-training result
-        """
-        try:
-            if not AUTO_TRAIN_AFTER_COMPLETION:
-                return {
-                    "ok": True,
-                    "auto_training_enabled": False,
-                    "message": "Auto-training is disabled",
-                }
-
-            # Extract info from send result
-            session_id = send_result.get("session_id", f"auto_{int(time.time())}")
-            success = send_result.get("ok", False)
-
-            # Record training feedback
-            record_result = self.record_training_feedback(
-                session_id=session_id,
-                success=success,
-                user_guidance="",  # Auto-training doesn't require explicit user guidance
-                attachment_type=send_result.get("filename", "unknown").split(".")[-1] if send_result.get("filename") else "unknown",
-                message_text=send_result.get("message", ""),
-            )
-
-            logging.info(f"V27 Auto-training completed for {session_type}: success={success}")
-
-            return {
-                "ok": True,
-                "auto_training_executed": True,
-                "session_id": session_id,
-                "success": success,
-                "training_recorded": record_result.get("ok", False),
-                "message": f"Auto-training completed after {session_type} send",
-            }
-
-        except Exception as e:
-            logging.error(f"Failed to auto-train after completion: {e}")
-            return {
-                "ok": False,
-                "error": str(e),
-                "message": "Failed to auto-train after completion",
-            }
-
-    def manage_offline_tasks(self, task_data: dict[str, Any]) -> dict[str, Any]:
-        """Manage tasks even when desktop is shut down (V27).
-
-        When OFFLINE_TRAINING_MANAGEMENT is enabled, this method queues tasks
-        for processing when the system reconnects. Tasks can include:
-        - Training data processing
-        - Send queue management
-        - Configuration updates
-
-        Args:
-            task_data: The task to queue for offline management
-
-        Returns:
-            dict with task queuing result
-        """
-        try:
-            if not OFFLINE_TRAINING_MANAGEMENT:
-                return {
-                    "ok": True,
-                    "offline_management_enabled": False,
-                    "message": "Offline task management is disabled",
-                }
-
-            # Create a queue entry for the task
-            queue_entry = {
-                "task_id": f"task_{int(time.time())}",
-                "queued_at": datetime.now(timezone.utc).isoformat(),
-                "status": "queued",
-                "task_type": task_data.get("type", "training"),
-                "task_data": task_data,
-                "will_process_on_reconnect": True,
-            }
-
-            # Save to queue file
-            queue_file = TRAINING_LOG_DIR / f"task_queue_{queue_entry['task_id']}.json"
-            with open(queue_file, 'w') as f:
-                json.dump(queue_entry, f, indent=2)
-
-            logging.info(f"V27 Task queued for offline management: {queue_entry['task_id']}")
-
-            return {
-                "ok": True,
-                "queued": True,
-                "task_id": queue_entry['task_id'],
-                "message": "Task queued for processing when system reconnects",
-                "will_process_on_reconnect": True,
-            }
-
-        except Exception as e:
-            logging.error(f"Failed to manage offline task: {e}")
-            return {
-                "ok": False,
-                "error": str(e),
-                "message": "Failed to manage offline task",
-            }
-
-    def process_queued_tasks(self) -> dict[str, Any]:
-        """Process all queued offline tasks (V27).
-
-        Should be called when the system reconnects after being shut down.
-        Processes all tasks that were queued while the system was offline.
-
-        Returns:
-            dict with task processing result
-        """
-        try:
-            processed = 0
-            failed = 0
-            results = []
-
-            for queue_file in TRAINING_LOG_DIR.glob("task_queue_*.json"):
-                try:
-                    with open(queue_file, 'r') as f:
-                        task_data = json.load(f)
-
-                    # Process the task
-                    task_type = task_data.get("task_type", "training")
-
-                    if task_type == "training":
-                        # Process training data from the task
-                        training_data = task_data.get("task_data", {})
-                        if training_data.get("user_guidance"):
-                            self._apply_learning(training_data["user_guidance"], training_data)
-
-                    # Mark as processed
-                    task_data["status"] = "completed"
-                    task_data["processed_at"] = datetime.now(timezone.utc).isoformat()
-
-                    with open(queue_file, 'w') as f:
-                        json.dump(task_data, f, indent=2)
-
-                    processed += 1
-                    results.append({"task_id": task_data.get("task_id"), "status": "completed"})
-
-                except Exception as e:
-                    logging.error(f"Failed to process queued task {queue_file}: {e}")
-                    failed += 1
-                    results.append({"task_id": queue_file.stem, "status": "failed", "error": str(e)})
-
-            # Clean up completed task files
-            for queue_file in TRAINING_LOG_DIR.glob("task_queue_*.json"):
-                try:
-                    with open(queue_file, 'r') as f:
-                        task_data = json.load(f)
-                    if task_data.get("status") == "completed":
-                        queue_file.unlink()
-                except Exception:
-                    pass
-
-            # Also process offline training data
-            offline_result = self.process_pending_offline_training()
-
-            logging.info(f"V27 Processed {processed} queued tasks, {failed} failed")
-
-            return {
-                "ok": True,
-                "processed": processed,
-                "failed": failed,
-                "offline_training_processed": offline_result.get("processed", 0),
-                "results": results,
-                "message": f"Processed {processed} queued tasks",
-            }
-
-        except Exception as e:
-            logging.error(f"Failed to process queued tasks: {e}")
-            return {
-                "ok": False,
-                "error": str(e),
-                "message": "Failed to process queued tasks",
-            }
+    def record_training_feedback(
+        self,
+        session_id: str,
+        success: bool,
+        user_guidance: str = "",
+        attachment_type: str = "",
+        message_text: str = "",
+    ) -> dict[str, Any]:
+        TRAINING_LOG_DIR.mkdir(parents=True, exist_ok=True)
+        path = TRAINING_LOG_DIR / "training_data.json"
+        entries: list[dict[str, Any]] = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else []
+        entries.append({
+            "entry_id": f"entry_{int(time.time())}",
+            "session_id": session_id,
+            "timestamp": _utc_now(),
+            "success": bool(success),
+            "user_guidance": user_guidance,
+            "attachment_type": attachment_type,
+            "message_text": message_text,
+        })
+        entries = entries[-1000:]
+        path.write_text(json.dumps(entries, indent=2), encoding="utf-8")
+        return {"ok": True, "entry_recorded": True, "total_entries": len(entries)}

@@ -1,1 +1,45 @@
-*ND whatsapp CRM/*\n*agy-byom-main/*\n*ND Projects/*\n*ND LOGO*\n*botique web sarees/*
+# Python & Build Artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+dist/
+_pyinstaller_build*/
+*.spec
+*.log
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# Secrets & Environment
+.env
+.env.local
+.env.*.local
+*.pem
+*.key
+
+# Runtime Data & Sessions (NEVER commit)
+data/
+nd_gateway_data/
+wa_session/
+training_logs/
+*.db
+*.db-shm
+*.db-wal
+.device_auth.dat
+.device_seal.key
+last_doc_error*.png
+
+# Local Binaries / Executables
+exe/*.exe
+exe/nd_gateway_data/
+ND_Gateway_API_Tester/tester_config.json
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
