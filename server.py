@@ -187,12 +187,16 @@ def make_handler(ctx: GatewayContext):
             try:
                 length = int(self.headers.get("Content-Length", "0") or "0")
             except ValueError:
+                self.close_connection = True
                 return None, "Invalid Content-Length header."
             if length > MAX_BODY_BYTES:
+                self.close_connection = True
                 return None, f"Payload too large (max {MAX_BODY_BYTES} bytes)."
             if length <= 0:
+                self._body_consumed = True
                 return {}, None
             raw = self.rfile.read(length)
+            self._body_consumed = True
             try:
                 data = json.loads(raw.decode("utf-8"))
                 if not isinstance(data, dict):
@@ -200,6 +204,32 @@ def make_handler(ctx: GatewayContext):
                 return data, None
             except Exception:
                 return None, "Malformed JSON payload."
+
+        def _drain_unconsumed_body(self) -> None:
+            """Prevent HTTP/1.1 keep-alive desync (e.g. '{}POST' 501) on routes that ignore request body."""
+            if getattr(self, "_body_consumed", False):
+                return
+            if (self.headers.get("Transfer-Encoding") or "").lower() == "chunked":
+                self.close_connection = True
+                return
+            raw_len = self.headers.get("Content-Length")
+            if not raw_len:
+                return
+            try:
+                length = int(raw_len)
+            except ValueError:
+                self.close_connection = True
+                return
+            if length <= 0:
+                return
+            if length <= 65536:
+                try:
+                    self.rfile.read(length)
+                    self._body_consumed = True
+                except Exception:
+                    self.close_connection = True
+            else:
+                self.close_connection = True
 
         def _cookie_value(self, name: str) -> str | None:
             cookie_hdr = self.headers.get("Cookie", "")
@@ -515,6 +545,13 @@ def make_handler(ctx: GatewayContext):
             self._dispatch_request("DELETE")
 
         def _dispatch_request(self, method: str) -> None:
+            self._body_consumed = False
+            try:
+                self._dispatch_request_inner(method)
+            finally:
+                self._drain_unconsumed_body()
+
+        def _dispatch_request_inner(self, method: str) -> None:
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path.rstrip("/") or "/"
             query = urllib.parse.parse_qs(parsed.query)

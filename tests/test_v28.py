@@ -422,6 +422,28 @@ class TestGatewayAPIAndSecurity(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(res["whatsapp"]["connection_status"], "connected")
 
+    def test_http11_keepalive_drains_unread_post_body(self) -> None:
+        """Regression: POST with '{}' body on routes that don't call _read_json must not corrupt next request."""
+        import http.client
+        self.db.create_admin("naidudigital", "Owner", "hash")
+        save_local_device_token("dev-tok-ka", github_login="naidudigital", runtime_dir=Path(self.tmp_dir.name))
+        self.db.create_trusted_device(hash_token("dev-tok-ka"), device_name="TestPC", github_login="naidudigital")
+        _, _, hdrs = self._req("GET", "/api/admin/auth/state")
+        set_cookie = hdrs.get("Set-Cookie", "").split(";")[0]
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            conn.request("POST", "/api/admin/whatsapp/connect", body="{}", headers={"Content-Type": "application/json", "Cookie": set_cookie})
+            r1 = conn.getresponse()
+            r1.read()
+            self.assertIn(r1.status, (200, 202))
+            conn.request("GET", "/api/health")
+            r2 = conn.getresponse()
+            body2 = json.loads(r2.read().decode("utf-8"))
+            self.assertEqual(r2.status, 200)
+            self.assertTrue(body2["ok"])
+        finally:
+            conn.close()
+
 
 class TestAPITesterClassifier(unittest.TestCase):
     def test_stage_classification(self) -> None:
