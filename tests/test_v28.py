@@ -288,6 +288,22 @@ class TestGatewayAPIAndSecurity(unittest.TestCase):
         code, data, _ = self._req("GET", "/api/health")
         self.assertEqual(code, 200)
         self.assertEqual(data["version"], "2.8.0")
+        self.assertIn(data["mode"], ("local", "cloud"))
+        self.assertFalse(data["github_required"])
+
+    def test_source_without_github_credentials_logs_in_locally(self) -> None:
+        orig_gh = self.srv_mod.GITHUB_OAUTH_ENABLED
+        orig_unlock = self.srv_mod.DEVICE_UNLOCK_ENABLED
+        try:
+            self.srv_mod.GITHUB_OAUTH_ENABLED = False
+            self.srv_mod.DEVICE_UNLOCK_ENABLED = False
+            code, state, _ = self._req("GET", "/api/admin/auth/state")
+            self.assertEqual(code, 200)
+            self.assertTrue(state["authenticated"])
+            self.assertFalse(state["github_only"])
+        finally:
+            self.srv_mod.GITHUB_OAUTH_ENABLED = orig_gh
+            self.srv_mod.DEVICE_UNLOCK_ENABLED = orig_unlock
 
     def test_static_frontend_served(self) -> None:
         for path in ("/", "/styles.css", "/app.js"):

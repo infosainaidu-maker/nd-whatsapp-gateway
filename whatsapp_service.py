@@ -230,8 +230,12 @@ class WhatsAppWebService:
 
     # ---------- Public Connection API ----------
 
-    def connect(self, force_new: bool = False) -> dict[str, Any]:
-        """Start real persistent WhatsApp Web browser session (non-blocking)."""
+    def connect(self, force_new: bool = False, wait: bool = False) -> dict[str, Any]:
+        """Start real persistent WhatsApp Web browser session.
+
+        By default (wait=False), enqueues browser launch onto the dedicated Playwright
+        worker thread and returns IMMEDIATELY so the HTTP API and UI never block.
+        """
         self._env_info = detect_available_browser()
         self._set_state(
             browser_engine_ready=self._env_info["ready"],
@@ -241,7 +245,7 @@ class WhatsAppWebService:
         if not self._env_info["ready"]:
             msg = (
                 "No supported browser engine available for real WhatsApp Web QR authentication. "
-                "Install Playwright and Google Chrome or Microsoft Edge on this host."
+                "Install Playwright and Google Chrome, Edge, or Chromium on this host."
             )
             self._set_state(
                 connection_status="error",
@@ -272,18 +276,23 @@ class WhatsAppWebService:
             qr_data_url=None,
             pairing_code=None,
         )
-        self._add_event("info", "Starting persistent WhatsApp Web browser session...")
-        try:
-            self._dispatch("connect", {"force_new": bool(force_new)}, timeout=35.0)
-        except Exception as exc:
-            err = f"Failed to start WhatsApp Web session: {exc}"
-            self._set_state(
-                connection_status="error",
-                session_status="error",
-                reconnection_status="failed",
-                last_error=err,
-            )
-            self._add_event("error", err)
+        self._add_event("info", "Queued WhatsApp Web browser launch in background worker...")
+        if wait:
+            try:
+                self._dispatch("connect", {"force_new": bool(force_new)}, timeout=35.0)
+            except Exception as exc:
+                err = f"Failed to start WhatsApp Web session: {exc}"
+                self._set_state(
+                    connection_status="error",
+                    session_status="error",
+                    reconnection_status="failed",
+                    last_error=err,
+                )
+                self._add_event("error", err)
+        else:
+            self._ensure_worker()
+            cmd = _Command(action="connect", payload={"force_new": bool(force_new)})
+            self._cmd_queue.put(cmd)
         return self.get_status(include_qr=True)
 
     def disconnect(self, clear_session: bool = False) -> dict[str, Any]:

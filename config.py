@@ -102,6 +102,21 @@ GITHUB_OAUTH_ENABLED = bool(GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET)
 DEVICE_UNLOCK_ENABLED = bool(UNLOCK_CODE_HASH)
 IS_FROZEN_EXE = bool(getattr(sys, "frozen", False))
 
+
+def _detect_operating_mode() -> str:
+    """Explicit operating mode: 'cloud' (Render/Docker/VPS) or 'local' (Windows EXE/source)."""
+    explicit = os.environ.get("ND_MODE", "").strip().lower()
+    if explicit in ("cloud", "local"):
+        return explicit
+    if any(os.environ.get(k) for k in ("RENDER", "RAILWAY_ENVIRONMENT", "FLY_APP_NAME", "DYNO")):
+        return "cloud"
+    if Path("/.dockerenv").is_file() or os.environ.get("ND_DATA_DIR") == "/data":
+        return "cloud"
+    return "local"
+
+
+OPERATING_MODE = _detect_operating_mode()
+
 # === V27 TRAINING AI MODE ===
 # Learning mode settings - system learns from user interactions to improve send success rates
 

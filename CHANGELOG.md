@@ -2,6 +2,14 @@
 
 ## V28 (2.8.0) — 2026-12-28 — Complete Repair Release
 
+### Source/Cloud Parity & Async Connection Repair
+- **Async Non-Blocking `connect()` (`whatsapp_service.py`)**: `connect(wait=False)` now enqueues browser launch onto the dedicated Playwright worker thread and returns immediately instead of blocking HTTP requests for up to 35s.
+- **Frontend Auth Timeout & Recovery (`static/app.js`)**: Added `AbortController` timeouts to `api()` (12s on boot auth check, 110s on attachment uploads), single-flight `_bootInFlight` guard, clear loading text, and a Retry button on timeout/network failure so the app never hangs indefinitely on authentication.
+- **Offline/Online Awareness (`static/app.js`)**: Displays honest toast notifications when connectivity drops or returns (WhatsApp delivery requires internet).
+- **Explicit Local / Cloud Operating Mode (`config.py`, `server.py`)**: Auto-detects `cloud` (Render/Docker/VPS) vs `local` (Windows EXE/source) and exposes `mode` and `github_required: false` in `/api/health` and auth responses.
+- **No Mandatory GitHub Login (`server.py`)**: Source and cloud modes match the EXE — GitHub OAuth is completely optional and disabled unless credentials are explicitly configured.
+- **Render/Linux Chromium & Fast Post-Scan Detection (`whatsapp_service.py`, `Dockerfile`, `render.yaml`)**: Added `/ms-playwright` detection, stale lock cleanup, fast JS `is_authenticated()` / `is_syncing_post_scan()`, 1.0s active polling, and a 35s stuck-sync auto-reload safeguard.
+
 ### Attachment Preview Patch (Post-Screenshot Diagnosis)
 - **Fixed WhatsApp Web 2026 Media Preview Detection (`whatsapp_service.py`)**:
   - Live diagnostic screenshot (`last_doc_error.png`) proved `2616650.jpg` uploaded and opened the full image editor with the green Send button visible, yet `has_active_preview_overlay()` returned `False` (causing 30s timeout: `"Media preview did not appear"`).

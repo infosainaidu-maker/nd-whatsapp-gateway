@@ -89,13 +89,36 @@
   }
 
   async function api(path, opts = {}) {
+    const timeoutMs = opts.timeoutMs || 20000;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
     const headers = Object.assign({ "Content-Type": "application/json" }, opts.headers || {});
-    const res = await fetch(path, {
-      method: opts.method || "GET",
-      headers,
-      credentials: "same-origin",
-      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
-    });
+    let res;
+    try {
+      res = await fetch(path, {
+        method: opts.method || "GET",
+        headers,
+        credentials: "same-origin",
+        signal: controller.signal,
+        body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+      });
+    } catch (err) {
+      clearTimeout(timer);
+      const isAbort = err && err.name === "AbortError";
+      return {
+        status: 0,
+        ok: false,
+        data: {
+          ok: false,
+          error: isAbort ? "timeout" : "network_error",
+          message: isAbort
+            ? `Request timed out after ${Math.round(timeoutMs / 1000)}s. Server may still be starting up.`
+            : "Could not reach the gateway server. Check that it is running and you are online.",
+        },
+      };
+    } finally {
+      clearTimeout(timer);
+    }
     let data = {};
     try {
       data = await res.json();
@@ -1206,6 +1229,7 @@
         const idemKey = `ui-doc-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
         const r = await api("/api/admin/documents/send", {
           method: "POST",
+          timeoutMs: 110000,
           body: {
             to: $("#doc-to").value.trim(),
             app_id: $("#msg-app").value,
@@ -2163,23 +2187,46 @@ Create a clean, reusable backend service module (sendMessage, sendPdf, sendInvoi
     });
   }
 
-  // ---- Boot ----
+  // ---- Boot (with timeout, single-flight guard, and recovery UI) ----
+  let _bootInFlight = false;
   async function boot() {
-    const r = await api("/api/admin/auth/state");
-    if (!r.ok) {
-      showAuth(false);
-      return;
-    }
-    if (r.data.authenticated && r.data.admin) {
-      state.admin = r.data.admin;
-      showApp();
-    } else {
-      showAuth(Boolean(r.data.needs_setup), {
-        needsDeviceUnlock: Boolean(r.data.needs_device_unlock),
-        githubOnly: Boolean(r.data.github_only),
-      });
+    if (_bootInFlight) return;
+    _bootInFlight = true;
+    const authErr = $("#auth-error");
+    const authSub = $("#auth-subtitle");
+    if (authSub) authSub.textContent = "Checking gateway session...";
+    try {
+      const r = await api("/api/admin/auth/state", { timeoutMs: 12000 });
+      if (!r.ok) {
+        showAuth(false);
+        if (authErr) {
+          authErr.classList.remove("hidden");
+          authErr.innerHTML = `${esc(r.data.message || "Could not verify session.")} <button type="button" id="boot-retry-btn" class="btn btn-cream btn-sm" style="margin-left:8px;">Retry</button>`;
+          const rb = $("#boot-retry-btn");
+          if (rb) rb.onclick = () => { authErr.classList.add("hidden"); _bootInFlight = false; boot(); };
+        }
+        return;
+      }
+      if (r.data.authenticated && r.data.admin) {
+        state.admin = r.data.admin;
+        showApp();
+      } else {
+        showAuth(Boolean(r.data.needs_setup), {
+          needsDeviceUnlock: Boolean(r.data.needs_device_unlock),
+          githubOnly: Boolean(r.data.github_only),
+        });
+      }
+    } finally {
+      _bootInFlight = false;
     }
   }
+
+  window.addEventListener("offline", () => {
+    toast("You are offline — WhatsApp sending requires an active internet connection.", "err");
+  });
+  window.addEventListener("online", () => {
+    toast("Internet connection restored.", "ok");
+  });
 
   // Disable right-click and common view-source/inspect shortcuts
   document.addEventListener("contextmenu", (e) => e.preventDefault());
