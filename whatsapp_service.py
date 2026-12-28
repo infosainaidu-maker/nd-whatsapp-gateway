@@ -557,6 +557,8 @@ class WhatsAppWebService:
         context = None
         page = None
         last_poll = 0.0
+        auth_sync_started_at: float | None = None
+        auth_sync_reloaded = False
 
         def close_browser() -> None:
             nonlocal context, page, pw
@@ -634,48 +636,82 @@ class WhatsAppWebService:
             page.goto("https://web.whatsapp.com", wait_until="domcontentloaded", timeout=60000)
 
         def is_authenticated() -> bool:
+            """Fast single-roundtrip DOM check for live authenticated WhatsApp Web session."""
             if page is None or page.is_closed():
                 return False
-            auth_selectors = [
-                "#pane-side",
-                "#side",
-                '[data-testid="chat-list"]',
-                '[data-testid="chat-list-search"]',
-                '[aria-label="Chat list"]',
-                '[aria-label="New chat"]',
-                'button[aria-label="New chat"]',
-                'span[data-icon="chat"]',
-                'div[contenteditable="true"][data-tab="3"]',
-                'div[role="textbox"][data-tab="3"]',
-            ]
-            for sel in auth_selectors:
-                try:
-                    loc = page.locator(sel)
-                    if loc.count() > 0 and loc.first.is_visible(timeout=350):
-                        return True
-                except Exception:
-                    continue
-            return False
+            try:
+                hit = page.evaluate(
+                    """() => {
+                        const selectors = [
+                            '#pane-side',
+                            '#side',
+                            '[data-testid="chat-list"]',
+                            '[data-testid="chat-list-search"]',
+                            '[aria-label="Chat list"]',
+                            '[aria-label="New chat"]',
+                            'button[aria-label="New chat"]',
+                            'span[data-icon="chat"]',
+                            'span[data-icon="new-chat-outline"]',
+                            'span[data-icon="chats-filled"]',
+                            'div[contenteditable="true"][data-tab="3"]',
+                            'div[role="textbox"][data-tab="3"]',
+                            'div[role="grid"][aria-label*="chat" i]'
+                        ];
+                        for (const sel of selectors) {
+                            const el = document.querySelector(sel);
+                            if (el) {
+                                const r = el.getBoundingClientRect();
+                                if (r.width > 0 && r.height > 0) return true;
+                            }
+                        }
+                        // Secondary check: search placeholder visible with no QR canvas
+                        const hasCanvas = Array.from(document.querySelectorAll('canvas')).some(c => {
+                            const r = c.getBoundingClientRect();
+                            return r.width >= 140 && r.height >= 140;
+                        });
+                        if (!hasCanvas) {
+                            const body = (document.body && document.body.innerText) || '';
+                            if (body.includes('Search or start a new chat')) return true;
+                        }
+                        return false;
+                    }"""
+                )
+                return bool(hit)
+            except Exception:
+                return False
 
         def is_syncing_post_scan() -> bool:
-            """Detect WhatsApp Web post-scan 'Loading your chats' / syncing state."""
+            """Fast check for genuine WhatsApp Web post-scan syncing screen."""
             if page is None or page.is_closed():
                 return False
-            sync_selectors = [
-                'div:has-text("Loading your chats")',
-                'div:has-text("Organizing messages")',
-                'div:has-text("Downloading messages")',
-                '[data-testid="startup"]',
-                "progress",
-            ]
-            for sel in sync_selectors:
-                try:
-                    loc = page.locator(sel)
-                    if loc.count() > 0 and loc.first.is_visible(timeout=200):
-                        return True
-                except Exception:
-                    continue
-            return False
+            try:
+                hit = page.evaluate(
+                    """() => {
+                        const hasCanvas = Array.from(document.querySelectorAll('canvas')).some(c => {
+                            const r = c.getBoundingClientRect();
+                            return r.width >= 140 && r.height >= 140;
+                        });
+                        if (hasCanvas) return false;
+                        const text = (document.body && document.body.innerText) || '';
+                        if (
+                            text.includes('Loading your chats') ||
+                            text.includes('Organizing messages') ||
+                            text.includes('Downloading messages') ||
+                            text.includes('Logging in')
+                        ) {
+                            return true;
+                        }
+                        const prog = document.querySelector('[data-testid="startup"], progress');
+                        if (prog) {
+                            const r = prog.getBoundingClientRect();
+                            if (r.width > 0 && r.height > 0) return true;
+                        }
+                        return false;
+                    }"""
+                )
+                return bool(hit)
+            except Exception:
+                return False
 
         def save_diag_screenshot(name: str = "last_doc_error.png") -> str | None:
             if page is None or page.is_closed():
@@ -689,7 +725,7 @@ class WhatsAppWebService:
                 return None
 
         def inspect_page() -> None:
-            nonlocal page
+            nonlocal page, auth_sync_started_at, auth_sync_reloaded
             if page is None or page.is_closed():
                 with self._lock:
                     was_active = self._state["connection_status"] not in ("disconnected", "error")
@@ -707,6 +743,8 @@ class WhatsAppWebService:
             try:
                 # 1. Strict live authentication check (NO historical message count!)
                 if is_authenticated():
+                    auth_sync_started_at = None
+                    auth_sync_reloaded = False
                     with self._lock:
                         was_connected = self._state["connection_status"] == "connected"
                         connected_at = self._state["connected_at"] or _utc_now()
@@ -788,6 +826,10 @@ class WhatsAppWebService:
 
                 # 3b. Post-scan sync detection (QR disappeared, chats loading/organizing)
                 if is_syncing_post_scan():
+                    now_m = time.monotonic()
+                    if auth_sync_started_at is None:
+                        auth_sync_started_at = now_m
+                        auth_sync_reloaded = False
                     with self._lock:
                         was_auth = self._state["connection_status"] == "authenticating"
                     self._set_state(
@@ -799,7 +841,15 @@ class WhatsAppWebService:
                     )
                     if not was_auth:
                         self._add_event("info", "QR scanned! WhatsApp Web is authenticating and syncing your chats...")
+                    elif (now_m - auth_sync_started_at) > 35.0 and not auth_sync_reloaded:
+                        auth_sync_reloaded = True
+                        self._add_event("warning", "Sync took over 35s — refreshing WhatsApp Web once to complete login...")
+                        try:
+                            page.reload(wait_until="domcontentloaded", timeout=35000)
+                        except Exception:
+                            pass
                     return
+                auth_sync_started_at = None
 
                 # 4. If previously connected and markers vanished, mark reconnecting
                 with self._lock:
@@ -1560,7 +1610,10 @@ class WhatsAppWebService:
                     cmd.event.set()
 
             now = time.monotonic()
-            if context is not None and page is not None and (now - last_poll) >= 2.0:
+            with self._lock:
+                cur_st = self._state["connection_status"]
+            poll_interval = 1.0 if cur_st in ("launching", "qr_ready", "authenticating", "pairing_ready") else 2.0
+            if context is not None and page is not None and (now - last_poll) >= poll_interval:
                 last_poll = now
                 inspect_page()
 

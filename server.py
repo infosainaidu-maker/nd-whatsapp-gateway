@@ -1087,7 +1087,8 @@ def make_handler(ctx: GatewayContext):
                         else None
                     )
                     if dev_rec:
-                        target_user = dev_rec.get("github_login") or ("local_owner" if IS_FROZEN_EXE else "")
+                        bypass_gh = IS_FROZEN_EXE or not GITHUB_OAUTH_ENABLED
+                        target_user = dev_rec.get("github_login") or ("local_owner" if bypass_gh else "")
                         if target_user:
                             restored = ctx.db.get_admin_by_username(target_user)
                             if restored:
@@ -1102,7 +1103,7 @@ def make_handler(ctx: GatewayContext):
                                         "needs_device_unlock": False,
                                         "device_unlocked": True,
                                         "github_oauth_enabled": GITHUB_OAUTH_ENABLED,
-                                        "github_only": not IS_FROZEN_EXE,
+                                        "github_only": bool(GITHUB_OAUTH_ENABLED and not IS_FROZEN_EXE),
                                         "needs_setup": False,
                                         "authenticated": True,
                                         "device_restored": True,
@@ -1119,15 +1120,16 @@ def make_handler(ctx: GatewayContext):
                                     extra_headers={"Set-Cookie": sess_cookie},
                                 )
                                 return
-                # Local Windows EXE bypasses GitHub Sign-In after unlock code
-                if IS_FROZEN_EXE and admin is None:
+                # Bypass GitHub Sign-In when running as Windows EXE OR when GitHub OAuth is not configured
+                if (IS_FROZEN_EXE or not GITHUB_OAUTH_ENABLED) and admin is None:
                     local_admin = ctx.db.get_admin_by_username("local_owner")
                     if not local_admin:
                         import secrets as _secrets
                         local_admin = ctx.db.create_admin("local_owner", "Owner", hash_password(_secrets.token_urlsafe(32)))
                     raw_tok, tok_hash = generate_session_token()
                     ctx.db.create_session(local_admin["id"], tok_hash, ADMIN_SESSION_TTL_HOURS, self._client_ip(), self.headers.get("User-Agent", ""))
-                    sess_cookie = f"{SESSION_COOKIE_NAME}={raw_tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age={ADMIN_SESSION_TTL_HOURS * 3600}"
+                    secure_flag = "; Secure" if self._is_https() else ""
+                    sess_cookie = f"{SESSION_COOKIE_NAME}={raw_tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age={ADMIN_SESSION_TTL_HOURS * 3600}{secure_flag}"
                     self._send_json(
                         200,
                         {
@@ -1188,15 +1190,16 @@ def make_handler(ctx: GatewayContext):
                 cookie = f"{DEVICE_UNLOCK_COOKIE}={device_sig}; Path=/; HttpOnly; SameSite=Lax; Max-Age=315360000{secure_flag}"
                 import secrets as _secrets
                 raw_dev_tok = _secrets.token_urlsafe(32)
+                bypass_gh = IS_FROZEN_EXE or not GITHUB_OAUTH_ENABLED
                 ctx.db.create_trusted_device(
                     hash_token(raw_dev_tok),
                     device_name=self.headers.get("User-Agent", "Desktop")[:80],
-                    github_login="local_owner" if IS_FROZEN_EXE else "",
+                    github_login="local_owner" if bypass_gh else "",
                 )
-                save_local_device_token(raw_dev_tok, github_login="local_owner" if IS_FROZEN_EXE else "", runtime_dir=RUNTIME_DIR)
+                save_local_device_token(raw_dev_tok, github_login="local_owner" if bypass_gh else "", runtime_dir=RUNTIME_DIR)
                 dev_cookie = f"{DEVICE_TOKEN_COOKIE}={raw_dev_tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age=315360000{secure_flag}"
-                if IS_FROZEN_EXE:
-                    # Local Windows EXE: unlock code logs directly into dashboard (no GitHub Sign-In required)
+                if bypass_gh:
+                    # EXE or source without GitHub OAuth: unlock code logs directly into dashboard
                     local_admin = ctx.db.get_admin_by_username("local_owner")
                     if not local_admin:
                         local_admin = ctx.db.create_admin("local_owner", "Owner", hash_password(_secrets.token_urlsafe(32)))
