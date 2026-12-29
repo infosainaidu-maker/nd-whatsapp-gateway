@@ -1,5 +1,43 @@
 # Changelog
 
+## V29 (2.9.0) — 2026-12-29 — Source-Only Update (V28 EXE Untouched)
+
+### Non-Negotiable Scope
+- **V28 EXE untouched:** `exe/NDWhatsAppGateway_v28.exe` was NOT modified, rebuilt, replaced, renamed, or deleted. All changes are source-only.
+
+### Access-Code Startup Restored & GitHub Login Removed
+- **Restored Access-Code Startup (`database.py`, `server.py`, `static/index.html`, `static/app.js`)**:
+  - Added `access_codes` table (salted SHA-256 hashed codes, optional expiry, revocation, usage tracking).
+  - First-run setup form (`POST /api/admin/auth/access-setup`) creates an owner access code when no env hash or DB code exists yet.
+  - Subsequent unlock via `POST /api/admin/auth/unlock` validates against `ND_UNLOCK_CODE_HASH` and DB `access_codes`, rejecting invalid, expired, or revoked codes.
+  - Trusted-device persistence restores sessions cleanly across restarts; **Lock / Reauthorize** revokes the trusted device and forces re-entry.
+  - Added Access Codes management card in **Settings** (`GET/POST/DELETE /api/admin/access-codes`, `POST /api/admin/access-codes/<id>/revoke`).
+- **Removed GitHub Login Completely from Normal App Usage (`config.py`, `server.py`, `app.py`, `static/index.html`, `static/app.js`)**:
+  - Removed GitHub login buttons, SVG, redirects, and OAuth checks from the UI and normal startup.
+  - `/api/admin/auth/github/start` and `/api/admin/auth/github/callback` now return HTTP `410 Gone` (`github_login_removed`).
+
+### API Key, Base URL & Multipart Uploads
+- **API Key Regeneration (`database.py`, `server.py`, `static/app.js`)**: Added `POST /api/admin/keys/<id>/regenerate` rotating keys securely (old key immediately invalidated, new key shown once).
+- **Server-Side API Connection Test (`server.py`, `static/app.js`)**: Added `POST /api/admin/api-test` verifying Base URL & API key without storing keys in browser storage or logging secrets.
+- **Request IDs & Rate-Limit Headers (`server.py`, `security.py`)**: Every `/api/v1/*` response now includes `request_id` plus `X-Request-ID` and `X-RateLimit-Remaining` headers.
+- **Multipart/Form-Data Uploads (`server.py`, `static/app.js`)**: Pure-stdlib `_parse_multipart_form_data()` enables real `multipart/form-data` uploads on both `POST /api/v1/documents/send` and `POST /api/admin/documents/send`, plus live XHR upload progress bar on the dashboard.
+
+### WhatsApp Session Stability
+- **Removed Aggressive Auto-Reload During Authentication (`whatsapp_service.py`)**: Removed the automatic `page.reload()` at 35s while `authenticating` that could interrupt valid QR scans; keeps the session alive and logs a gentle notice after 90s recommending Manual Reconnect if truly stuck.
+- **Status-Transition & Incoming Message Callbacks (`whatsapp_service.py`, `app.py`)**: Emits real status changes to webhooks and polls visible unread chats every 10s when `connected` (deduped via SHA-256) into the Inbox.
+
+### Real Inbox & Signed Webhooks
+- **Inbox & Conversations (`database.py`, `server.py`, `app.py`, `static/app.js`)**: Added `inbox_messages` table plus `GET /api/admin/inbox/conversations` and `GET /api/admin/inbox/messages` with search/direction filters and zero fake sample data.
+- **Webhooks & Events (`database.py`, `security.py`, `server.py`, `app.py`, `static/app.js`)**:
+  - Added `webhooks` and `webhook_events` tables with HMAC-SHA256 signing (`X-ND-Signature-256`), `X-ND-Event`, `X-ND-Event-Id`, duplicate-event protection, and redacted error logging.
+  - Added `POST /api/v1/webhooks/inbound` for signature-verified inbound events.
+  - Added admin CRUD, test dispatch, and event-log viewer (`GET/POST/PUT/DELETE /api/admin/webhooks`, `POST /api/admin/webhooks/<id>/test`, `GET /api/admin/webhooks/events`).
+
+### Security & Version Consistency
+- Added `redact_secrets()`, `generate_request_id()`, `generate_webhook_secret()`, `sign_webhook_payload()`, `verify_webhook_signature()` in `security.py`.
+- Masked `webhook_inbound_secret` out of `GET/PUT /api/admin/settings` responses.
+- Updated `VERSION` to `2.9.0`, `.env.example`, `README.md`, `.github/workflows/ci.yml`, and replaced `tests/test_v28.py` with `tests/test_v29.py`.
+
 ## V28 (2.8.0) — 2026-12-28 — Complete Repair Release
 
 ### Live-Tested QR State Machine & Source/Cloud Parity Fix

@@ -171,11 +171,66 @@ class Database:
                     revoked_at TEXT
                 );
 
+                CREATE TABLE IF NOT EXISTS access_codes (
+                    id TEXT PRIMARY KEY,
+                    label TEXT NOT NULL DEFAULT 'Owner Access Code',
+                    code_hash TEXT NOT NULL,
+                    code_salt TEXT NOT NULL,
+                    is_active INTEGER NOT NULL DEFAULT 1,
+                    expires_at TEXT,
+                    created_at TEXT NOT NULL,
+                    last_used_at TEXT,
+                    revoked_at TEXT
+                );
+
+                CREATE TABLE IF NOT EXISTS inbox_messages (
+                    id TEXT PRIMARY KEY,
+                    wa_message_id TEXT UNIQUE,
+                    direction TEXT NOT NULL DEFAULT 'in',
+                    contact_name TEXT NOT NULL DEFAULT '',
+                    phone TEXT NOT NULL,
+                    body TEXT NOT NULL DEFAULT '',
+                    media_type TEXT,
+                    media_filename TEXT,
+                    status TEXT NOT NULL DEFAULT 'received',
+                    event_ts TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS webhooks (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    url TEXT NOT NULL,
+                    secret TEXT NOT NULL,
+                    events_json TEXT NOT NULL DEFAULT '["message.incoming","message.status","connection.status"]',
+                    is_active INTEGER NOT NULL DEFAULT 1,
+                    last_status_code INTEGER,
+                    last_triggered_at TEXT,
+                    last_error TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS webhook_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    event_id TEXT UNIQUE NOT NULL,
+                    event_type TEXT NOT NULL,
+                    webhook_id TEXT,
+                    direction TEXT NOT NULL DEFAULT 'outbound',
+                    payload_json TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    http_status INTEGER,
+                    error_message TEXT,
+                    created_at TEXT NOT NULL
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_messages_created ON messages(created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_messages_app ON messages(app_id, created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_otps_recipient ON otps(recipient, created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_logs_created ON request_logs(created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_logs_app ON request_logs(app_id, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_inbox_phone ON inbox_messages(phone, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_webhook_events_created ON webhook_events(created_at DESC);
                 """
             )
             # Safe additive migrations for existing V2.0.x databases
@@ -1001,3 +1056,292 @@ class Database:
         with self._lock:
             self._conn.commit()
         return self.path.read_bytes()
+
+    # ---------- V29 Access Codes ----------
+
+    def has_any_access_code(self, active_only: bool = False) -> bool:
+        if active_only:
+            now = utc_now_iso()
+            row = self.query_one(
+                "SELECT COUNT(*) AS cnt FROM access_codes "
+                "WHERE is_active = 1 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)",
+                (now,),
+            )
+        else:
+            row = self.query_one("SELECT COUNT(*) AS cnt FROM access_codes")
+        return bool(row and row["cnt"] > 0)
+
+    def create_access_code(
+        self,
+        label: str,
+        code_hash: str,
+        code_salt: str,
+        expires_at: str | None = None,
+    ) -> dict[str, Any]:
+        cid = f"ac_{secrets.token_hex(6)}"
+        now = utc_now_iso()
+        self.execute(
+            """
+            INSERT INTO access_codes (id, label, code_hash, code_salt, is_active, expires_at, created_at)
+            VALUES (?, ?, ?, ?, 1, ?, ?)
+            """,
+            (cid, (label or "Owner Access Code").strip()[:80], code_hash, code_salt, expires_at, now),
+        )
+        return self.query_one(
+            "SELECT id, label, is_active, expires_at, created_at, last_used_at, revoked_at FROM access_codes WHERE id = ?",
+            (cid,),
+        ) or {}
+
+    def list_access_codes(self) -> list[dict[str, Any]]:
+        return self.query_all(
+            "SELECT id, label, is_active, expires_at, created_at, last_used_at, revoked_at "
+            "FROM access_codes ORDER BY created_at DESC"
+        )
+
+    def get_active_access_codes_for_verify(self) -> list[dict[str, Any]]:
+        return self.query_all(
+            "SELECT id, label, code_hash, code_salt, is_active, expires_at, revoked_at FROM access_codes"
+        )
+
+    def touch_access_code(self, code_id: str) -> None:
+        self.execute("UPDATE access_codes SET last_used_at = ? WHERE id = ?", (utc_now_iso(), code_id))
+
+    def revoke_access_code(self, code_id: str) -> bool:
+        cur = self.execute(
+            "UPDATE access_codes SET is_active = 0, revoked_at = ? WHERE id = ? AND is_active = 1",
+            (utc_now_iso(), code_id),
+        )
+        return cur.rowcount > 0
+
+    def delete_access_code(self, code_id: str) -> bool:
+        cur = self.execute("DELETE FROM access_codes WHERE id = ?", (code_id,))
+        return cur.rowcount > 0
+
+    # ---------- V29 API Key Regeneration ----------
+
+    def regenerate_api_key(
+        self, key_id: str, new_prefix: str, new_last4: str, new_hash: str
+    ) -> dict[str, Any] | None:
+        existing = self.query_one("SELECT * FROM api_keys WHERE id = ?", (key_id,))
+        if not existing:
+            return None
+        self.execute(
+            """
+            UPDATE api_keys
+            SET key_prefix = ?, key_last4 = ?, key_hash = ?, is_active = 1, revoked_at = NULL
+            WHERE id = ?
+            """,
+            (new_prefix, new_last4, new_hash, key_id),
+        )
+        return self.query_one(
+            """
+            SELECT k.id, k.app_id, a.name AS app_name, k.name, k.key_prefix, k.key_last4,
+                   k.is_active, k.request_count, k.last_used_at, k.created_at, k.revoked_at
+            FROM api_keys k JOIN applications a ON a.id = k.app_id WHERE k.id = ?
+            """,
+            (key_id,),
+        )
+
+    # ---------- V29 Real Inbox & Conversations ----------
+
+    def upsert_inbox_message(
+        self,
+        *,
+        wa_message_id: str | None,
+        direction: str,
+        contact_name: str,
+        phone: str,
+        body: str,
+        media_type: str | None = None,
+        media_filename: str | None = None,
+        status: str = "received",
+        event_ts: str | None = None,
+    ) -> tuple[dict[str, Any], bool]:
+        """Insert a genuine inbox message if not already recorded. Returns (row, is_new)."""
+        if wa_message_id:
+            existing = self.query_one("SELECT * FROM inbox_messages WHERE wa_message_id = ?", (wa_message_id,))
+            if existing:
+                return existing, False
+        mid = f"inb_{secrets.token_hex(8)}"
+        now = utc_now_iso()
+        ts = event_ts or now
+        self.execute(
+            """
+            INSERT INTO inbox_messages
+            (id, wa_message_id, direction, contact_name, phone, body, media_type, media_filename, status, event_ts, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (mid, wa_message_id, direction, (contact_name or "").strip()[:120], (phone or "").strip()[:64], body or "", media_type, media_filename, status, ts, now),
+        )
+        return (self.query_one("SELECT * FROM inbox_messages WHERE id = ?", (mid,)) or {}), True
+
+    def list_inbox_messages(
+        self,
+        search: str = "",
+        phone: str = "",
+        direction: str = "",
+        status: str = "",
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        where: list[str] = []
+        params: list[Any] = []
+        if search:
+            like = f"%{search}%"
+            where.append("(phone LIKE ? OR contact_name LIKE ? OR body LIKE ?)")
+            params.extend([like, like, like])
+        if phone:
+            where.append("phone = ?")
+            params.append(phone)
+        if direction:
+            where.append("direction = ?")
+            params.append(direction)
+        if status:
+            where.append("status = ?")
+            params.append(status)
+        wsql = ("WHERE " + " AND ".join(where)) if where else ""
+        return self.query_all(
+            f"SELECT * FROM inbox_messages {wsql} ORDER BY created_at DESC LIMIT ?",
+            tuple(params + [max(1, min(300, limit))]),
+        )
+
+    def list_inbox_conversations(self, limit: int = 50, search: str = "") -> list[dict[str, Any]]:
+        if search:
+            like = f"%{search}%"
+            return self.query_all(
+                """
+                SELECT phone,
+                       MAX(contact_name) AS contact_name,
+                       COUNT(*) AS message_count,
+                       MAX(created_at) AS last_message_at,
+                       (SELECT body FROM inbox_messages i2 WHERE i2.phone = i1.phone ORDER BY i2.created_at DESC LIMIT 1) AS last_body,
+                       (SELECT direction FROM inbox_messages i2 WHERE i2.phone = i1.phone ORDER BY i2.created_at DESC LIMIT 1) AS last_direction,
+                       (SELECT status FROM inbox_messages i2 WHERE i2.phone = i1.phone ORDER BY i2.created_at DESC LIMIT 1) AS last_status
+                FROM inbox_messages i1
+                WHERE phone LIKE ? OR contact_name LIKE ? OR body LIKE ?
+                GROUP BY phone
+                ORDER BY last_message_at DESC
+                LIMIT ?
+                """,
+                (like, like, like, max(1, min(200, limit))),
+            )
+        return self.query_all(
+            """
+            SELECT phone,
+                   MAX(contact_name) AS contact_name,
+                   COUNT(*) AS message_count,
+                   MAX(created_at) AS last_message_at,
+                   (SELECT body FROM inbox_messages i2 WHERE i2.phone = i1.phone ORDER BY i2.created_at DESC LIMIT 1) AS last_body,
+                   (SELECT direction FROM inbox_messages i2 WHERE i2.phone = i1.phone ORDER BY i2.created_at DESC LIMIT 1) AS last_direction,
+                   (SELECT status FROM inbox_messages i2 WHERE i2.phone = i1.phone ORDER BY i2.created_at DESC LIMIT 1) AS last_status
+            FROM inbox_messages i1
+            GROUP BY phone
+            ORDER BY last_message_at DESC
+            LIMIT ?
+            """,
+            (max(1, min(200, limit)),),
+        )
+
+    # ---------- V29 Webhooks & Signed Events ----------
+
+    def create_webhook(self, name: str, url: str, secret: str, events: list[str]) -> dict[str, Any]:
+        wid = f"wh_{secrets.token_hex(6)}"
+        now = utc_now_iso()
+        self.execute(
+            """
+            INSERT INTO webhooks (id, name, url, secret, events_json, is_active, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, 1, ?, ?)
+            """,
+            (wid, name.strip()[:80], url.strip(), secret, json.dumps(events), now, now),
+        )
+        return self.get_webhook(wid) or {}
+
+    def get_webhook(self, webhook_id: str, include_secret: bool = False) -> dict[str, Any] | None:
+        row = self.query_one("SELECT * FROM webhooks WHERE id = ?", (webhook_id,))
+        if row:
+            try:
+                row["events"] = json.loads(row.get("events_json") or "[]")
+            except Exception:
+                row["events"] = []
+            if not include_secret:
+                sec = str(row.pop("secret", "") or "")
+                row["secret_preview"] = (sec[:8] + "..." + sec[-4:]) if len(sec) > 12 else "****"
+        return row
+
+    def list_webhooks(self, include_secret: bool = False) -> list[dict[str, Any]]:
+        rows = self.query_all("SELECT * FROM webhooks ORDER BY created_at DESC")
+        for r in rows:
+            try:
+                r["events"] = json.loads(r.get("events_json") or "[]")
+            except Exception:
+                r["events"] = []
+            if not include_secret:
+                sec = str(r.pop("secret", "") or "")
+                r["secret_preview"] = (sec[:8] + "..." + sec[-4:]) if len(sec) > 12 else "****"
+        return rows
+
+    def update_webhook(self, webhook_id: str, data: dict[str, Any]) -> dict[str, Any] | None:
+        existing = self.get_webhook(webhook_id)
+        if not existing:
+            return None
+        name = str(data.get("name", existing["name"])).strip()[:80]
+        url = str(data.get("url", existing["url"])).strip()
+        events = data.get("events") if isinstance(data.get("events"), list) else existing.get("events", [])
+        is_active = 1 if data.get("is_active", existing["is_active"]) else 0
+        self.execute(
+            "UPDATE webhooks SET name = ?, url = ?, events_json = ?, is_active = ?, updated_at = ? WHERE id = ?",
+            (name, url, json.dumps(events), is_active, utc_now_iso(), webhook_id),
+        )
+        return self.get_webhook(webhook_id)
+
+    def delete_webhook(self, webhook_id: str) -> bool:
+        cur = self.execute("DELETE FROM webhooks WHERE id = ?", (webhook_id,))
+        return cur.rowcount > 0
+
+    def touch_webhook_delivery(self, webhook_id: str, status_code: int | None, error_message: str | None = None) -> None:
+        self.execute(
+            "UPDATE webhooks SET last_status_code = ?, last_triggered_at = ?, last_error = ? WHERE id = ?",
+            (status_code, utc_now_iso(), error_message, webhook_id),
+        )
+
+    def has_webhook_event(self, event_id: str) -> bool:
+        row = self.query_one("SELECT 1 FROM webhook_events WHERE event_id = ?", (event_id,))
+        return bool(row)
+
+    def record_webhook_event(
+        self,
+        *,
+        event_id: str,
+        event_type: str,
+        payload_json: str,
+        status: str,
+        webhook_id: str | None = None,
+        direction: str = "outbound",
+        http_status: int | None = None,
+        error_message: str | None = None,
+    ) -> bool:
+        """Record a webhook event with duplicate-event_id protection. Returns True if newly inserted."""
+        try:
+            self.execute(
+                """
+                INSERT INTO webhook_events
+                (event_id, event_type, webhook_id, direction, payload_json, status, http_status, error_message, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (event_id, event_type, webhook_id, direction, payload_json, status, http_status, error_message, utc_now_iso()),
+            )
+            return True
+        except sqlite3.IntegrityError:
+            return False
+
+    def list_webhook_events(self, limit: int = 80, direction: str = "") -> list[dict[str, Any]]:
+        if direction:
+            return self.query_all(
+                "SELECT id, event_id, event_type, webhook_id, direction, status, http_status, error_message, created_at "
+                "FROM webhook_events WHERE direction = ? ORDER BY id DESC LIMIT ?",
+                (direction, max(1, min(300, limit))),
+            )
+        return self.query_all(
+            "SELECT id, event_id, event_type, webhook_id, direction, status, http_status, error_message, created_at "
+            "FROM webhook_events ORDER BY id DESC LIMIT ?",
+            (max(1, min(300, limit)),),
+        )

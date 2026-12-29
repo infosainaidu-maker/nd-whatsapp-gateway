@@ -131,11 +131,16 @@ class WhatsAppWebService:
         session_dir: Path | str = WA_SESSION_DIR,
         get_setting: Callable[[str, str], str] | None = None,
         set_setting: Callable[[dict[str, Any]], Any] | None = None,
+        on_status_change: Callable[[str, str, dict[str, Any]], None] | None = None,
+        on_incoming: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.session_dir = Path(session_dir)
         self.session_dir.mkdir(parents=True, exist_ok=True)
         self._get_setting = get_setting or (lambda k, d="": d)
         self._set_setting = set_setting or (lambda d: None)
+        self._on_status_change = on_status_change
+        self._on_incoming = on_incoming
+        self._seen_incoming_ids: set[str] = set()
 
         self._lock = threading.RLock()
         self._cmd_queue: queue.Queue[_Command] = queue.Queue()
@@ -165,7 +170,7 @@ class WhatsAppWebService:
             "unofficial_notice": UNOFFICIAL_NOTICE,
             "events": [],
         }
-        self._add_event("info", "Gateway V28 initialized. WhatsApp session is currently disconnected.")
+        self._add_event("info", "Gateway V29 initialized. WhatsApp session is currently disconnected.")
 
     # ---------- State Helpers ----------
 
@@ -176,13 +181,22 @@ class WhatsAppWebService:
             del events[50:]
 
     def _set_state(self, **kwargs: Any) -> None:
+        changed: tuple[str, str, dict[str, Any]] | None = None
         with self._lock:
+            old_status = str(self._state.get("connection_status") or "disconnected")
             self._state.update(kwargs)
-            conn_status = self._state.get("connection_status")
+            conn_status = str(self._state.get("connection_status") or "disconnected")
             self._state["connected"] = conn_status == "connected"
             self._state["qr_code_available"] = bool(self._state.get("qr_data_url"))
             self._state["last_checked_at"] = _utc_now()
             self._state["session_has_data"] = self.session_dir.exists() and any(self.session_dir.iterdir())
+            if old_status != conn_status and self._on_status_change:
+                changed = (old_status, conn_status, {"last_error": self._state.get("last_error"), "browser_channel": self._state.get("browser_channel")})
+        if changed and self._on_status_change:
+            try:
+                self._on_status_change(*changed)
+            except Exception:
+                pass
 
     def get_status(self, include_qr: bool = True) -> dict[str, Any]:
         with self._lock:
@@ -575,15 +589,16 @@ class WhatsAppWebService:
         context = None
         page = None
         last_poll = 0.0
+        last_incoming_poll = 0.0
         auth_sync_started_at: float | None = None
-        auth_sync_reloaded = False
+        auth_sync_warned = False
         qr_ever_shown = False
 
         def close_browser() -> None:
-            nonlocal context, page, pw, qr_ever_shown, auth_sync_started_at, auth_sync_reloaded
+            nonlocal context, page, pw, qr_ever_shown, auth_sync_started_at, auth_sync_warned
             qr_ever_shown = False
             auth_sync_started_at = None
-            auth_sync_reloaded = False
+            auth_sync_warned = False
             try:
                 if context is not None:
                     context.close()
@@ -771,7 +786,7 @@ class WhatsAppWebService:
                 return None
 
         def inspect_page() -> None:
-            nonlocal page, auth_sync_started_at, auth_sync_reloaded, qr_ever_shown
+            nonlocal page, auth_sync_started_at, auth_sync_warned, qr_ever_shown
             if page is None or page.is_closed():
                 with self._lock:
                     was_active = self._state["connection_status"] not in ("disconnected", "error")
@@ -790,7 +805,7 @@ class WhatsAppWebService:
                 # 1. Strict live authentication check (NO historical message count!)
                 if is_authenticated():
                     auth_sync_started_at = None
-                    auth_sync_reloaded = False
+                    auth_sync_warned = False
                     with self._lock:
                         was_connected = self._state["connection_status"] == "connected"
                         connected_at = self._state["connected_at"] or _utc_now()
@@ -872,11 +887,12 @@ class WhatsAppWebService:
                     return
 
                 # 3b. Post-scan sync detection (QR disappeared, chats loading/organizing)
+                # V29: NEVER aggressively reload or destroy the session during valid authentication!
                 if is_syncing_post_scan():
                     now_m = time.monotonic()
                     if auth_sync_started_at is None:
                         auth_sync_started_at = now_m
-                        auth_sync_reloaded = False
+                        auth_sync_warned = False
                     with self._lock:
                         was_auth = self._state["connection_status"] == "authenticating"
                     self._set_state(
@@ -887,25 +903,16 @@ class WhatsAppWebService:
                         last_error=None,
                     )
                     if not was_auth:
-                        self._add_event("info", "QR scanned! WhatsApp Web is authenticating and syncing your chats...")
-                    elif (now_m - auth_sync_started_at) > 90.0:
-                        self._set_state(
-                            connection_status="error",
-                            session_status="error",
-                            reconnection_status="failed",
-                            last_error="WhatsApp Web authentication sync exceeded 90s. Click Auto-Solve / Heal or Connect WhatsApp to retry.",
+                        self._add_event("info", "QR scanned! WhatsApp Web is authenticating and syncing chats (no forced reload)...")
+                    elif (now_m - auth_sync_started_at) > 90.0 and not auth_sync_warned:
+                        auth_sync_warned = True
+                        self._add_event(
+                            "warning",
+                            "Authentication sync is taking longer than 90s. Keeping session alive — click Manual Reconnect only if stuck.",
                         )
-                        self._add_event("error", "Authentication sync exceeded 90s deadline; awaiting manual retry.")
-                        auth_sync_started_at = None
-                    elif (now_m - auth_sync_started_at) > 35.0 and not auth_sync_reloaded:
-                        auth_sync_reloaded = True
-                        self._add_event("warning", "Sync took over 35s — refreshing WhatsApp Web once to complete login...")
-                        try:
-                            page.reload(wait_until="domcontentloaded", timeout=35000)
-                        except Exception:
-                            pass
                     return
                 auth_sync_started_at = None
+                auth_sync_warned = False
 
                 # 4. If previously connected and markers vanished, mark reconnecting
                 with self._lock:
@@ -1613,6 +1620,61 @@ class WhatsAppWebService:
                     "diagnostic_screenshot": save_diag_screenshot(),
                 }
 
+        def poll_incoming_chats() -> None:
+            """Read genuine visible unread/incoming chat previews from WhatsApp Web."""
+            if not self._on_incoming or page is None or page.is_closed() or not self.is_connected():
+                return
+            try:
+                rows = page.evaluate(
+                    """() => {
+                        const pane = document.querySelector('#pane-side');
+                        if (!pane) return [];
+                        const items = Array.from(pane.querySelectorAll('[role="listitem"], [data-testid="cell-frame-container"]')).slice(0, 15);
+                        const out = [];
+                        for (const el of items) {
+                            const titleEl = el.querySelector('span[title][dir="auto"], span[title]');
+                            const title = titleEl ? (titleEl.getAttribute('title') || '').trim() : '';
+                            if (!title) continue;
+                            const unreadEl = el.querySelector('[aria-label*="unread" i], span[data-testid="icon-unread-count"]');
+                            if (!unreadEl) continue;
+                            const texts = Array.from(el.querySelectorAll('span[dir="ltr"], span[dir="auto"]'))
+                                .map(s => (s.innerText || '').trim())
+                                .filter(t => t && t !== title);
+                            const snippet = texts.length ? texts[texts.length - 1] : '';
+                            const timeEl = el.querySelector('div[class*="_ak8i"], [data-testid="cell-frame-meta"] span');
+                            const timeStr = timeEl ? (timeEl.innerText || '').trim() : '';
+                            out.push({ contact: title, body: snippet, time: timeStr });
+                        }
+                        return out;
+                    }"""
+                )
+                for row in (rows or []):
+                    contact = str(row.get("contact") or "").strip()
+                    body = str(row.get("body") or "").strip()
+                    tstr = str(row.get("time") or "").strip()
+                    if not contact or not body:
+                        continue
+                    import hashlib
+                    wa_id = "wa_prev_" + hashlib.sha256(f"{contact}|{body}|{tstr}".encode("utf-8")).hexdigest()[:20]
+                    if wa_id in self._seen_incoming_ids:
+                        continue
+                    self._seen_incoming_ids.add(wa_id)
+                    if len(self._seen_incoming_ids) > 2000:
+                        self._seen_incoming_ids.clear()
+                    phone_digits = re.sub(r"\D+", "", contact)
+                    phone_val = f"+{phone_digits}" if 7 <= len(phone_digits) <= 15 else contact
+                    self._on_incoming({
+                        "wa_message_id": wa_id,
+                        "direction": "in",
+                        "contact_name": contact,
+                        "phone": phone_val,
+                        "body": body,
+                        "status": "received",
+                        "event_ts": _utc_now(),
+                    })
+            except Exception:
+                pass
+
         # ---------- Worker Loop ----------
         while not self._stop_event.is_set():
             try:
@@ -1673,6 +1735,9 @@ class WhatsAppWebService:
             if context is not None and page is not None and (now - last_poll) >= poll_interval:
                 last_poll = now
                 inspect_page()
+            if cur_st == "connected" and context is not None and page is not None and (now - last_incoming_poll) >= 10.0:
+                last_incoming_poll = now
+                poll_incoming_chats()
 
         close_browser()
 

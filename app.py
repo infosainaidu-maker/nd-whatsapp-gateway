@@ -16,7 +16,7 @@ from config import (
     AUTO_OPEN_BROWSER,
     BRAND_NAME,
     DB_PATH,
-    GITHUB_OAUTH_ENABLED,
+    DEVICE_UNLOCK_ENABLED,
     HOST,
     OPERATING_MODE,
     PORT,
@@ -49,8 +49,56 @@ def main() -> None:
         db.create_admin(env_user, os.environ.get("ND_ADMIN_NAME", "Administrator"), hash_password(env_pass))
         print(f"[INFO] Initialized admin account '{env_user}' from environment.")
 
-    wa = WhatsAppWebService(session_dir=WA_SESSION_DIR, get_setting=db.get_setting, set_setting=db.set_settings)
+    ctx_ref: dict[str, GatewayContext] = {}
+
+    def _on_wa_status(old_status: str, new_status: str, meta: dict) -> None:
+        c = ctx_ref.get("ctx")
+        if c:
+            c.dispatch_webhook_event(
+                "connection.status",
+                {"previous_status": old_status, "status": new_status, **(meta or {})},
+            )
+
+    def _on_wa_incoming(msg: dict) -> None:
+        c = ctx_ref.get("ctx")
+        if not c:
+            return
+        contact = str(msg.get("contact_name") or "").strip()
+        phone = str(msg.get("phone") or "").strip() or contact
+        body = str(msg.get("body") or "").strip()
+        if not body:
+            return
+        msg_id = str(msg.get("wa_message_id") or "").strip() or None
+        _, is_new = c.db.upsert_inbox_message(
+            wa_message_id=msg_id,
+            direction="in",
+            contact_name=contact,
+            phone=phone,
+            body=body,
+            status="received",
+            event_ts=msg.get("event_ts"),
+        )
+        if is_new:
+            c.dispatch_webhook_event(
+                "message.incoming",
+                {
+                    "wa_message_id": msg_id,
+                    "contact_name": contact,
+                    "from": phone,
+                    "body": body,
+                    "event_ts": msg.get("event_ts"),
+                },
+            )
+
+    wa = WhatsAppWebService(
+        session_dir=WA_SESSION_DIR,
+        get_setting=db.get_setting,
+        set_setting=db.set_settings,
+        on_status_change=_on_wa_status,
+        on_incoming=_on_wa_incoming,
+    )
     ctx = GatewayContext(db=db, wa=wa)
+    ctx_ref["ctx"] = ctx
     server = create_server(HOST, PORT, ctx)
 
     # Auto-resume persistent WhatsApp session if user had left it connected
@@ -69,7 +117,8 @@ def main() -> None:
     print(f"  LAN / Mobile    : {lan_url}")
     print(f"  API Base URL    : {local_url}/api/v1")
     print(f"  Operating Mode  : {OPERATING_MODE.upper()}")
-    print(f"  GitHub OAuth    : {'OPTIONAL (enabled)' if GITHUB_OAUTH_ENABLED else 'DISABLED (no GitHub login required)'}")
+    print(f"  Access-Code Gate: {'CONFIGURED' if (DEVICE_UNLOCK_ENABLED or db.has_any_access_code(active_only=False)) else 'FIRST-RUN SETUP READY'}")
+    print(f"  GitHub Login    : REMOVED (not required in V29)")
     print(f"  Database Path   : {DB_PATH}")
     print(f"  WA Session Dir  : {WA_SESSION_DIR}")
     print(f"  Meta Cloud API  : NOT REQUIRED")

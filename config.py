@@ -20,7 +20,7 @@ def _read_version() -> str:
             text = (base / "VERSION").read_text(encoding="utf-8", errors="ignore").strip()
             if text:
                 return text.split()[0]
-    return "2.8.0"
+    return "2.9.0"
 
 
 APP_VERSION = _read_version()
@@ -91,20 +91,20 @@ ADMIN_SESSION_TTL_HOURS = int(os.environ.get("ND_SESSION_TTL_HOURS", "720"))
 API_KEY_PREFIX = "ndwhatsapp_"
 MAX_BODY_BYTES = int(os.environ.get("ND_MAX_BODY_BYTES", str(24 * 1024 * 1024)))
 
-# Owner-only GitHub OAuth 2.0 + Device Unlock Gate (configured strictly via environment variables).
-# Never hardcode plaintext passwords, access codes, or default OAuth credentials.
+# Access-Code Device Gate (configured via env hash OR created on first run in SQLite).
+# Never hardcode plaintext passwords or access codes.
 UNLOCK_CODE_HASH = os.environ.get("ND_UNLOCK_CODE_HASH", "").strip().lower()
-GITHUB_CLIENT_ID = os.environ.get("ND_GITHUB_CLIENT_ID", "").strip()
-GITHUB_CLIENT_SECRET = os.environ.get("ND_GITHUB_CLIENT_SECRET", "").strip()
-GITHUB_REDIRECT_URI = os.environ.get("ND_GITHUB_REDIRECT_URI", "").strip().rstrip("/")
-ALLOWED_GITHUB_LOGIN = os.environ.get("ND_ALLOWED_GITHUB_LOGIN", "").strip().lower()
-GITHUB_OAUTH_ENABLED = bool(GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET)
-# GitHub login is strictly opt-in so source & Render behave like the Windows EXE by default.
-GITHUB_LOGIN_REQUIRED = (
-    os.environ.get("ND_FORCE_GITHUB_OAUTH", "false").strip().lower() in ("1", "true", "yes")
-    and GITHUB_OAUTH_ENABLED
-)
 DEVICE_UNLOCK_ENABLED = bool(UNLOCK_CODE_HASH)
+
+# V29: GitHub OAuth login has been completely removed from normal app usage.
+# GitHub is used only for source-code hosting, development, and CI updates.
+GITHUB_OAUTH_ENABLED = False
+GITHUB_LOGIN_REQUIRED = False
+
+# Optional default webhook signing secret (per-webhook secrets are auto-generated in SQLite).
+WEBHOOK_DEFAULT_SECRET = os.environ.get("ND_WEBHOOK_SECRET", "").strip()
+WEBHOOK_TIMEOUT_SECONDS = int(os.environ.get("ND_WEBHOOK_TIMEOUT_SECONDS", "8"))
+
 IS_FROZEN_EXE = bool(getattr(sys, "frozen", False))
 
 

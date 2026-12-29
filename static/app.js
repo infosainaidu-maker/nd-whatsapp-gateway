@@ -17,17 +17,19 @@
   };
 
   const VIEW_META = {
-    dashboard: { title: "Dashboard", subtitle: "Live status, API metrics, and gateway health" },
+    dashboard: { title: "Dashboard", subtitle: "Live status, API metrics, and gateway health (V29)" },
     connection: { title: "WhatsApp Connection", subtitle: "Authorized QR-based WhatsApp Web session manager" },
-    keys: { title: "API Key Management", subtitle: "Create, copy once, monitor, and revoke independent API keys" },
+    keys: { title: "API Key Management", subtitle: "Generate, regenerate, test, close, and revoke independent API keys" },
     applications: { title: "Applications", subtitle: "Create, edit, disable, or delete external projects like Naidu Nexus" },
-    messages: { title: "Message Management", subtitle: "Dispatch real test & regular messages via WhatsApp Web" },
+    messages: { title: "Message Management", subtitle: "Dispatch real test & regular messages and attachments via WhatsApp Web" },
+    inbox: { title: "Inbox", subtitle: "Real incoming & outgoing WhatsApp conversations (no fake sample data)" },
     bulk: { title: "Bulk Excel Send", subtitle: "Upload Excel/CSV (From | To [dual supported] | Content) — messages only" },
     formats: { title: "Formats & Invoice PDF", subtitle: "Setup Hospital, School, Shop profiles and generate/send Invoice PDFs" },
     otp: { title: "OTP Management", subtitle: "Cryptographically generated, hashed OTP send & verify console" },
     history: { title: "Message History", subtitle: "Searchable delivery ledger with CSV export" },
-    docs: { title: "API Documentation", subtitle: "REST v1 reference, .env integration, and live API tester" },
-    settings: { title: "Settings", subtitle: "Gateway URL, OTP defaults, browser engine, and security" },
+    webhooks: { title: "Webhooks & Events", subtitle: "HMAC-SHA256 signed outbound webhooks & inbound event log" },
+    docs: { title: "API Documentation", subtitle: "REST v1 reference, multipart uploads, webhooks & live API tester" },
+    settings: { title: "Settings", subtitle: "Access codes, trusted devices, gateway URL, browser engine & security" },
   };
 
   // ---- Utilities ----
@@ -196,73 +198,42 @@
   $("#modal-close").addEventListener("click", closeModal);
   $("#modal-backdrop").addEventListener("click", closeModal);
 
-  // ---- Auth Flow ----
+  // ---- Auth Flow (V29: Access-Code + Trusted Device only; GitHub login removed) ----
   function showAuth(needsSetup, opts = {}) {
     state.needsSetup = needsSetup;
     stopWaPoll();
     $("#app-shell").classList.add("hidden");
     $("#auth-screen").classList.remove("hidden");
-    $("#auth-error").classList.add("hidden");
+    const authErr = $("#auth-error");
     const uErr = $("#unlock-error");
-    const ghErr = $("#github-auth-error");
+    const sErr = $("#access-setup-error");
+    if (authErr) authErr.classList.add("hidden");
     if (uErr) uErr.classList.add("hidden");
-    if (ghErr) ghErr.classList.add("hidden");
-
-    const params = new URLSearchParams(window.location.search);
-    const authError = params.get("auth_error");
-    if (authError) {
-      const msgMap = {
-        unauthorized_github_account: "Access denied. Only the authorized owner GitHub account can sign in.",
-        device_locked: "Device is locked. Enter the access code first.",
-        invalid_oauth_state: "Security verification failed. Please try again.",
-        github_not_configured: "GitHub Sign-In is not configured on this server yet.",
-        github_auth_failed: "GitHub Sign-In failed. Please try again.",
-        token_exchange_failed: "Could not complete GitHub token exchange.",
-      };
-      const friendly = msgMap[authError] || `Authentication error: ${authError}`;
-      if (opts.githubOnly && ghErr) {
-        ghErr.textContent = friendly;
-        ghErr.classList.remove("hidden");
-      } else {
-        $("#auth-error").textContent = friendly;
-        $("#auth-error").classList.remove("hidden");
-      }
-      window.history.replaceState({}, document.title, window.location.pathname);
-    }
+    if (sErr) sErr.classList.add("hidden");
 
     const uForm = $("#unlock-form");
-    const ghWrap = $("#github-auth-wrap");
+    const sForm = $("#access-setup-form");
     const brandBlock = $("#auth-brand-block");
+    if (brandBlock) brandBlock.classList.remove("hidden");
+    document.title = "ND WhatsApp Gateway V29 | Access";
 
-    if (opts.needsDeviceUnlock) {
-      document.title = "Access";
-      if (brandBlock) brandBlock.classList.add("hidden");
-      uForm.classList.remove("hidden");
-      ghWrap.classList.add("hidden");
-      $("#auth-subtitle").textContent = "";
+    if (opts.serverError) {
+      uForm.classList.add("hidden");
+      sForm.classList.add("hidden");
+      $("#auth-subtitle").textContent = "Could not connect to the gateway. Verify it is running and retry.";
       return;
     }
 
-    document.title = "ND WhatsApp Gateway | Naidu Digital";
-    if (brandBlock) brandBlock.classList.remove("hidden");
-    uForm.classList.add("hidden");
-    if (opts.githubOnly && opts.githubOauthEnabled) {
-      ghWrap.classList.remove("hidden");
-      $("#auth-subtitle").textContent = "Sign in with your authorized GitHub account to continue.";
-    } else {
-      ghWrap.classList.add("hidden");
-      $("#auth-subtitle").textContent = opts.serverError
-        ? "Could not connect to the gateway. Verify it is running and retry."
-        : "Local owner session is ready. Click Retry to open the dashboard.";
-      const errEl = $("#auth-error");
-      if (errEl && !opts.serverError) {
-        errEl.className = "alert alert-warn";
-        errEl.innerHTML = `No GitHub login is required on this server. <button type="button" id="local-open-btn" class="btn btn-navy btn-sm" style="margin-left:8px;">Open Dashboard</button>`;
-        errEl.classList.remove("hidden");
-        const lb = $("#local-open-btn");
-        if (lb) lb.onclick = () => { errEl.classList.add("hidden"); boot(); };
-      }
+    if (opts.needsAccessSetup) {
+      uForm.classList.add("hidden");
+      sForm.classList.remove("hidden");
+      $("#auth-subtitle").textContent = "Create your owner access code to protect this local gateway.";
+      return;
     }
+
+    sForm.classList.add("hidden");
+    uForm.classList.remove("hidden");
+    $("#auth-subtitle").textContent = "Enter your access code to unlock this device.";
   }
 
   // Disable right-click and common view-source/inspect shortcuts
@@ -275,6 +246,41 @@
       (e.ctrlKey && (k === "u" || k === "s"))
     ) {
       e.preventDefault();
+    }
+  });
+
+  $("#access-setup-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const errEl = $("#access-setup-error");
+    errEl.classList.add("hidden");
+    const code = $("#setup-code").value.trim();
+    const confirmCode = $("#setup-code-confirm").value.trim();
+    const label = $("#setup-code-label").value.trim() || "Owner Access Code";
+    if (code.length < 6) {
+      errEl.textContent = "Access code must be at least 6 characters.";
+      errEl.classList.remove("hidden");
+      return;
+    }
+    if (code !== confirmCode) {
+      errEl.textContent = "Access codes do not match.";
+      errEl.classList.remove("hidden");
+      return;
+    }
+    const btn = $("#access-setup-submit");
+    btn.disabled = true;
+    try {
+      const r = await api("/api/admin/auth/access-setup", { method: "POST", body: { code, label } });
+      if (!r.ok) {
+        errEl.textContent = r.data.message || "Could not create access code.";
+        errEl.classList.remove("hidden");
+        return;
+      }
+      $("#setup-code").value = "";
+      $("#setup-code-confirm").value = "";
+      toast("Access code created & this device is now trusted.", "ok");
+      boot();
+    } finally {
+      btn.disabled = false;
     }
   });
 
@@ -300,20 +306,27 @@
   });
 
   function showApp() {
-    document.title = "ND WhatsApp Gateway | Naidu Digital";
+    document.title = "ND WhatsApp Gateway V29 | Naidu Digital";
     $("#auth-screen").classList.add("hidden");
     $("#app-shell").classList.remove("hidden");
-    const name = state.admin?.full_name || state.admin?.username || "Administrator";
+    const name = state.admin?.full_name || state.admin?.username || "Owner";
     $("#user-display-name").textContent = name;
     $("#user-avatar").textContent = name.charAt(0).toUpperCase();
     navigate(state.view || "dashboard");
   }
 
   $("#logout-btn").addEventListener("click", async () => {
-    await api("/api/admin/auth/logout", { method: "POST" });
+    await api("/api/admin/auth/logout", { method: "POST", body: { revoke_device: false } });
     state.admin = null;
-    toast("Signed out securely.", "info");
-    showAuth(false);
+    toast("Signed out. This device remains trusted for quick re-entry.", "info");
+    boot();
+  });
+
+  $("#lock-device-btn").addEventListener("click", async () => {
+    await api("/api/admin/auth/logout", { method: "POST", body: { revoke_device: true } });
+    state.admin = null;
+    toast("Device locked. Access Code required on next entry.", "ok");
+    showAuth(false, { needsDeviceUnlock: true });
   });
 
   // ---- Navigation & Mobile Drawer ----
@@ -385,10 +398,12 @@
       else if (state.view === "keys") await renderKeys();
       else if (state.view === "applications") await renderApplications();
       else if (state.view === "messages") await renderMessages();
+      else if (state.view === "inbox") await renderInbox();
       else if (state.view === "bulk") await renderBulk();
       else if (state.view === "formats") await renderFormats();
       else if (state.view === "otp") await renderOtp();
       else if (state.view === "history") await renderHistory();
+      else if (state.view === "webhooks") await renderWebhooks();
       else if (state.view === "docs") await renderDocs();
       else if (state.view === "settings") await renderSettings();
     } catch (err) {
@@ -801,7 +816,7 @@
         launching: "Launching browser engine...",
         browser_ready: "Browser ready. Navigating to web.whatsapp.com...",
         loading_whatsapp: "Loading WhatsApp Web login screen...",
-        authenticating: "QR scanned! Syncing your WhatsApp chats (auto-reloads at 35s if slow)...",
+        authenticating: "QR scanned! Authenticating & syncing chats (no aggressive auto-reload)...",
         reconnecting: "Re-verifying WhatsApp Web session...",
       };
       stage.innerHTML = `
@@ -857,6 +872,7 @@
             <td>
               <div class="row" style="gap:6px;">
                 <button class="btn btn-cream btn-sm" data-edit-key="${esc(k.id)}" data-key-name="${esc(k.name)}">Edit</button>
+                <button class="btn btn-navy btn-sm" data-regen-key="${esc(k.id)}">Regenerate</button>
                 ${k.is_active
                   ? `<button class="btn btn-outline btn-sm" data-revoke="${esc(k.id)}">Close</button>`
                   : `<button class="btn btn-gold btn-sm" data-reactivate="${esc(k.id)}">Re-open</button>`}
@@ -891,6 +907,23 @@
               <button type="submit" class="btn btn-gold btn-block" ${!state.apps.length ? "disabled" : ""}>Generate API Key</button>
             </div>
           </form>
+        </div>
+
+        <div class="card stack-sm">
+          <div class="card-title">Test API Base URL &amp; Key Connection</div>
+          <div class="small muted">Verifies your Base URL and API key on the backend without storing or exposing the key in browser storage.</div>
+          <form id="api-conn-test-form" class="grid-3" style="align-items:end;">
+            <div class="field">
+              <label for="test-base-url">API Base URL</label>
+              <input id="test-base-url" type="text" value="${esc(state.baseUrl)}" required />
+            </div>
+            <div class="field">
+              <label for="test-api-key">API Key (ndwhatsapp_...)</label>
+              <input id="test-api-key" type="password" placeholder="Paste key to test (never saved)" required autocomplete="off" />
+            </div>
+            <button type="submit" id="test-api-btn" class="btn btn-navy">Test Connection</button>
+          </form>
+          <div id="api-conn-test-out" class="hidden"></div>
         </div>
 
         <div class="card">
@@ -948,6 +981,57 @@
         },
       });
     };
+
+    $("#api-conn-test-form").onsubmit = async (e) => {
+      e.preventDefault();
+      const out = $("#api-conn-test-out");
+      const btn = $("#test-api-btn");
+      btn.disabled = true;
+      btn.textContent = "Testing...";
+      out.className = "hidden";
+      const r = await api("/api/admin/api-test", {
+        method: "POST",
+        body: {
+          base_url: $("#test-base-url").value.trim(),
+          api_key: $("#test-api-key").value.trim(),
+        },
+      });
+      btn.disabled = false;
+      btn.textContent = "Test Connection";
+      $("#test-api-key").value = "";
+      if (r.ok && r.data.ok) {
+        out.className = "alert alert-success";
+        out.textContent = `${r.data.message} (HTTP ${r.data.status_code}, ${r.data.latency_ms} ms, WA: ${r.data.whatsapp_status || "unknown"})`;
+      } else {
+        out.className = "alert alert-danger";
+        out.textContent = `Test failed (HTTP ${r.data.status_code || r.status}): ${r.data.message || r.data.error || "Unknown error"}`;
+      }
+    };
+
+    $$("[data-regen-key]").forEach((btn) => {
+      btn.onclick = async () => {
+        const r = await api(`/api/admin/keys/${btn.dataset.regenKey}/regenerate`, { method: "POST" });
+        if (!r.ok) { toast(r.data.message || "Regenerate failed.", "err"); return; }
+        const plain = r.data.plain_api_key;
+        openModal({
+          title: "API Key Regenerated — Copy Now",
+          bodyHtml: `
+            <div class="stack-md">
+              <div class="alert alert-warn"><strong>Important:</strong> ${esc(r.data.warning)}</div>
+              <div class="row" style="flex-wrap:nowrap;">
+                <input type="text" readonly value="${esc(plain)}" class="mono" />
+                <button class="btn btn-gold btn-sm" id="copy-regen-key">Copy</button>
+              </div>
+            </div>
+          `,
+          footerHtml: `<button class="btn btn-cream" id="m-regen-done">Done</button>`,
+          onMount: () => {
+            $("#copy-regen-key").onclick = () => copyText(plain, "New API key copied!");
+            $("#m-regen-done").onclick = () => { closeModal(); renderKeys(); };
+          },
+        });
+      };
+    });
 
     $$("[data-revoke]").forEach((btn) => {
       btn.onclick = async () => {
@@ -1214,6 +1298,10 @@
                 <label for="doc-caption">Caption / Text Message</label>
                 <textarea id="doc-caption" style="min-height:70px;" placeholder="Message sent along with your PDF / attachment..."></textarea>
               </div>
+              <div id="doc-upload-progress" class="hidden" style="background:rgba(10,22,40,0.08); border-radius:6px; overflow:hidden; height:8px;">
+                <div id="doc-upload-bar" style="height:100%; width:0%; background:var(--gold-500); transition:width 0.15s;"></div>
+              </div>
+              <div id="doc-upload-label" class="small muted hidden"></div>
               <div id="send-doc-result" class="hidden"></div>
               <button type="submit" id="send-doc-btn" class="btn btn-navy">Send Attachment + Text</button>
             </form>
@@ -1267,31 +1355,50 @@
       const file = $("#doc-file").files[0];
       const out = $("#send-doc-result");
       const btn = $("#send-doc-btn");
+      const progWrap = $("#doc-upload-progress");
+      const progBar = $("#doc-upload-bar");
+      const progLbl = $("#doc-upload-label");
       if (!file) { toast("Please choose a file to attach.", "err"); return; }
       btn.disabled = true;
       btn.textContent = "Uploading & Sending...";
       out.className = "hidden";
+      progWrap.classList.remove("hidden");
+      progLbl.classList.remove("hidden");
+      progBar.style.width = "5%";
+      progLbl.textContent = `Uploading '${file.name}' (${(file.size / 1024).toFixed(1)} KB)...`;
       try {
-        const b64 = await new Promise((resolve, reject) => {
-          const reader = new FileReader();
-          reader.onload = () => resolve(String(reader.result || ""));
-          reader.onerror = () => reject(new Error("Could not read file."));
-          reader.readAsDataURL(file);
+        const fd = new FormData();
+        fd.append("to", $("#doc-to").value.trim());
+        fd.append("app_id", $("#msg-app").value);
+        fd.append("filename", file.name);
+        fd.append("mime_type", file.type || "");
+        fd.append("caption", $("#doc-caption").value.trim());
+        fd.append("idempotency_key", `ui-doc-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`);
+        fd.append("file", file, file.name);
+
+        const r = await new Promise((resolve) => {
+          const xhr = new XMLHttpRequest();
+          xhr.open("POST", "/api/admin/documents/send", true);
+          xhr.withCredentials = true;
+          xhr.timeout = 110000;
+          xhr.upload.onprogress = (ev) => {
+            if (ev.lengthComputable) {
+              const pct = Math.min(85, Math.round((ev.loaded / ev.total) * 85));
+              progBar.style.width = `${pct}%`;
+              progLbl.textContent = pct >= 85 ? "Uploaded to gateway — sending through WhatsApp Web..." : `Uploading ${pct}%...`;
+            }
+          };
+          xhr.onload = () => {
+            progBar.style.width = "100%";
+            let parsed = {};
+            try { parsed = JSON.parse(xhr.responseText || "{}"); } catch {}
+            resolve({ status: xhr.status, ok: xhr.status >= 200 && xhr.status < 300 && parsed.ok !== false, data: parsed });
+          };
+          xhr.onerror = () => resolve({ status: 0, ok: false, data: { error: "network_error", message: "Network error during attachment upload." } });
+          xhr.ontimeout = () => resolve({ status: 0, ok: false, data: { error: "timeout", message: "Attachment upload/send timed out." } });
+          xhr.send(fd);
         });
-        const idemKey = `ui-doc-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-        const r = await api("/api/admin/documents/send", {
-          method: "POST",
-          timeoutMs: 110000,
-          body: {
-            to: $("#doc-to").value.trim(),
-            app_id: $("#msg-app").value,
-            filename: file.name,
-            file_base64: b64,
-            mime_type: file.type || "",
-            caption: $("#doc-caption").value.trim(),
-            idempotency_key: idemKey,
-          },
-        });
+        progLbl.classList.add("hidden");
         if (r.ok && r.data.status === "sent") {
           out.className = "alert alert-success";
           out.textContent = `Attachment '${r.data.filename}' sent & verified in WhatsApp chat! (ID: ${r.data.message_id || ""})`;
@@ -1309,6 +1416,8 @@
         out.className = "alert alert-danger";
         out.textContent = String(err.message || err);
       } finally {
+        progWrap.classList.add("hidden");
+        progBar.style.width = "0%";
         btn.disabled = false;
         btn.textContent = "Send Attachment + Text";
       }
@@ -1342,6 +1451,216 @@
         toast("Message not sent — see error details.", "err");
       }
     };
+  }
+
+  // ---- 5a. Real Inbox & Conversations (V29) ----
+  async function renderInbox() {
+    $("#content").innerHTML = `
+      <div class="stack-md">
+        <div class="card card-cream row-between">
+          <div>
+            <div class="card-title">Live WhatsApp Inbox</div>
+            <div class="small muted">Displays real incoming chat previews and your outgoing gateway messages. Zero fake sample conversations.</div>
+          </div>
+          <div class="row">
+            <input id="inbox-search" placeholder="Search contact, phone, message..." style="min-width:220px;" />
+            <button id="inbox-refresh" class="btn btn-navy btn-sm">Refresh</button>
+          </div>
+        </div>
+        <div class="grid-sidebar">
+          <div class="card stack-sm" style="max-height:65vh; overflow-y:auto;">
+            <div class="card-title">Conversations</div>
+            <div id="inbox-conv-list" class="stack-sm small muted">Loading conversations...</div>
+          </div>
+          <div class="card stack-sm" style="max-height:65vh; overflow-y:auto;">
+            <div class="row-between">
+              <div class="card-title" id="inbox-thread-title">All Messages</div>
+              <select id="inbox-dir-filter" style="width:auto;">
+                <option value="">All</option>
+                <option value="in">Incoming</option>
+                <option value="out">Outgoing</option>
+              </select>
+            </div>
+            <div id="inbox-msg-list" class="stack-sm small muted">Loading messages...</div>
+          </div>
+        </div>
+      </div>
+    `;
+
+    let activePhone = "";
+    async function loadInbox() {
+      const search = $("#inbox-search").value.trim();
+      const dir = $("#inbox-dir-filter").value;
+      const [cRes, mRes] = await Promise.all([
+        api(`/api/admin/inbox/conversations?search=${encodeURIComponent(search)}`),
+        api(`/api/admin/inbox/messages?phone=${encodeURIComponent(activePhone)}&direction=${encodeURIComponent(dir)}&search=${encodeURIComponent(search)}`),
+      ]);
+      const convs = (cRes.ok && cRes.data.conversations) || [];
+      const msgs = (mRes.ok && mRes.data.messages) || [];
+      const cBox = $("#inbox-conv-list");
+      const mBox = $("#inbox-msg-list");
+      if (!convs.length) {
+        cBox.innerHTML = `<div class="muted small">No real conversations captured yet. Connect WhatsApp or send a message to see live data.</div>`;
+      } else {
+        cBox.innerHTML = convs.map((c) => `
+          <div class="event-item" style="cursor:pointer; ${activePhone === c.phone ? "border-color:var(--gold-500); background:#fffaf0;" : ""}" data-inbox-phone="${esc(c.phone)}">
+            <div class="row-between">
+              <strong>${esc(c.contact_name || c.phone)}</strong>
+              <span class="pill pill-neutral">${c.message_count || 0}</span>
+            </div>
+            <div class="small muted mono">${esc(c.phone)}</div>
+            <div class="small muted">${esc((c.last_body || "").slice(0, 80))}</div>
+          </div>
+        `).join("");
+        $$("[data-inbox-phone]").forEach((el) => {
+          el.onclick = () => {
+            activePhone = activePhone === el.dataset.inboxPhone ? "" : el.dataset.inboxPhone;
+            $("#inbox-thread-title").textContent = activePhone ? `Conversation: ${activePhone}` : "All Messages";
+            loadInbox();
+          };
+        });
+      }
+      if (!msgs.length) {
+        mBox.innerHTML = `<div class="muted small">No matching messages.</div>`;
+      } else {
+        mBox.innerHTML = msgs.map((m) => `
+          <div class="event-item ${m.direction === "in" ? "info" : (m.status === "sent" ? "success" : "warning")}">
+            <div class="row-between">
+              <span><strong>${m.direction === "in" ? "IN" : "OUT"}</strong> • ${esc(m.contact_name || m.phone)}</span>
+              <span class="pill ${m.status === "sent" || m.status === "received" ? "pill-ok" : "pill-warn"}">${esc(m.status)}</span>
+            </div>
+            <div style="margin:4px 0; word-break:break-word;">${esc(m.body)}</div>
+            <div class="small muted">${m.media_filename ? `📎 ${esc(m.media_filename)} • ` : ""}${fmtDate(m.event_ts || m.created_at)}</div>
+          </div>
+        `).join("");
+      }
+    }
+    $("#inbox-refresh").onclick = loadInbox;
+    $("#inbox-dir-filter").onchange = loadInbox;
+    $("#inbox-search").oninput = () => { clearTimeout(window._ibTimer); window._ibTimer = setTimeout(loadInbox, 250); };
+    loadInbox();
+  }
+
+  // ---- 7b. Webhooks & Events (V29) ----
+  async function renderWebhooks() {
+    const [whRes, evRes] = await Promise.all([
+      api("/api/admin/webhooks"),
+      api("/api/admin/webhooks/events?limit=60"),
+    ]);
+    const hooks = (whRes.ok && whRes.data.webhooks) || [];
+    const events = (evRes.ok && evRes.data.events) || [];
+
+    const hookRows = hooks.length
+      ? hooks.map((h) => `
+          <tr>
+            <td><strong>${esc(h.name)}</strong></td>
+            <td class="mono small" style="word-break:break-all;">${esc(h.url)}</td>
+            <td class="small">${esc((h.events || []).join(", "))}</td>
+            <td><span class="pill ${h.is_active ? "pill-ok" : "pill-err"}">${h.is_active ? "Active" : "Paused"}</span></td>
+            <td class="small">${h.last_status_code || "—"} ${h.last_error ? `<div style="color:var(--err);">${esc(h.last_error)}</div>` : ""}</td>
+            <td>
+              <div class="row" style="gap:6px;">
+                <button class="btn btn-cream btn-sm" data-wh-test="${esc(h.id)}">Test</button>
+                <button class="btn btn-outline btn-sm" data-wh-toggle="${esc(h.id)}" data-active="${h.is_active ? 1 : 0}">${h.is_active ? "Pause" : "Enable"}</button>
+                <button class="btn btn-danger btn-sm" data-wh-del="${esc(h.id)}">Delete</button>
+              </div>
+            </td>
+          </tr>`).join("")
+      : `<tr><td colspan="6" class="muted">No webhooks configured yet.</td></tr>`;
+
+    const evRows = events.length
+      ? events.map((ev) => `
+          <tr>
+            <td class="mono small">${esc(ev.event_id)}</td>
+            <td><span class="pill ${ev.direction === "inbound" ? "pill-info" : "pill-gold"}">${esc(ev.direction)}</span></td>
+            <td>${esc(ev.event_type)}</td>
+            <td><span class="pill ${ev.status === "delivered" || ev.status === "accepted" ? "pill-ok" : "pill-err"}">${esc(ev.status)}</span></td>
+            <td class="small">${ev.http_status || "—"}</td>
+            <td class="small muted">${fmtDate(ev.created_at)}</td>
+          </tr>`).join("")
+      : `<tr><td colspan="6" class="muted">No webhook events recorded yet.</td></tr>`;
+
+    $("#content").innerHTML = `
+      <div class="stack-lg">
+        <div class="card card-cream">
+          <div class="card-title" style="margin-bottom:10px;">Add Outbound Webhook (HMAC-SHA256 Signed)</div>
+          <form id="wh-create-form" class="stack-md">
+            <div class="grid-2">
+              <div class="field"><label>Name</label><input id="wh-name" placeholder="CRM Webhook" required /></div>
+              <div class="field"><label>Target URL (http/https)</label><input id="wh-url" placeholder="https://example.com/webhooks/nd" required /></div>
+            </div>
+            <div class="row" style="gap:12px;">
+              <label class="small"><input type="checkbox" class="wh-ev" value="message.incoming" checked /> message.incoming</label>
+              <label class="small"><input type="checkbox" class="wh-ev" value="message.status" checked /> message.status</label>
+              <label class="small"><input type="checkbox" class="wh-ev" value="connection.status" checked /> connection.status</label>
+              <label class="small"><input type="checkbox" class="wh-ev" value="automation.event" /> automation.event</label>
+            </div>
+            <button type="submit" class="btn btn-gold" style="align-self:flex-start;">Create Webhook</button>
+          </form>
+        </div>
+
+        <div class="card">
+          <div class="card-title" style="margin-bottom:10px;">Configured Webhooks</div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Name</th><th>URL</th><th>Events</th><th>Status</th><th>Last Delivery</th><th>Actions</th></tr></thead>
+              <tbody>${hookRows}</tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title" style="margin-bottom:10px;">Event Log (Outbound &amp; Inbound)</div>
+          <div class="small muted" style="margin-bottom:8px;">Inbound signed endpoint: <code>POST /api/v1/webhooks/inbound</code> with <code>X-ND-Signature-256</code>.</div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Event ID</th><th>Direction</th><th>Event</th><th>Status</th><th>HTTP</th><th>Time</th></tr></thead>
+              <tbody>${evRows}</tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    `;
+
+    $("#wh-create-form").onsubmit = async (e) => {
+      e.preventDefault();
+      const eventsSel = $$(".wh-ev").filter((c) => c.checked).map((c) => c.value);
+      const r = await api("/api/admin/webhooks", {
+        method: "POST",
+        body: { name: $("#wh-name").value.trim(), url: $("#wh-url").value.trim(), events: eventsSel },
+      });
+      if (!r.ok) { toast(r.data.message || "Failed to create webhook.", "err"); return; }
+      openModal({
+        title: "Webhook Created — Save Signing Secret",
+        bodyHtml: `<div class="stack-sm"><div class="alert alert-warn">${esc(r.data.warning)}</div><input type="text" readonly class="mono" value="${esc(r.data.signing_secret)}" /></div>`,
+        footerHtml: `<button class="btn btn-gold" id="wh-copy-sec">Copy Secret</button><button class="btn btn-cream" id="wh-sec-done">Done</button>`,
+        onMount: () => {
+          $("#wh-copy-sec").onclick = () => copyText(r.data.signing_secret, "Signing secret copied!");
+          $("#wh-sec-done").onclick = () => { closeModal(); renderWebhooks(); };
+        },
+      });
+    };
+
+    $$("[data-wh-test]").forEach((btn) => {
+      btn.onclick = async () => {
+        const r = await api(`/api/admin/webhooks/${btn.dataset.whTest}/test`, { method: "POST" });
+        if (r.ok) { toast("Test event dispatched!", "ok"); setTimeout(renderWebhooks, 700); }
+        else toast(r.data.message || "Test failed.", "err");
+      };
+    });
+    $$("[data-wh-toggle]").forEach((btn) => {
+      btn.onclick = async () => {
+        const next = btn.dataset.active !== "1";
+        const r = await api(`/api/admin/webhooks/${btn.dataset.whToggle}`, { method: "PUT", body: { is_active: next } });
+        if (r.ok) { toast(`Webhook ${next ? "enabled" : "paused"}.`, "ok"); renderWebhooks(); }
+      };
+    });
+    $$("[data-wh-del]").forEach((btn) => {
+      btn.onclick = async () => {
+        const r = await api(`/api/admin/webhooks/${btn.dataset.whDel}`, { method: "DELETE" });
+        if (r.ok) { toast("Webhook deleted.", "ok"); renderWebhooks(); }
+      };
+    });
   }
 
   // ---- 5b. Bulk Excel Send (From | To [dual supported] | Content) ----
@@ -2155,6 +2474,20 @@ Create a clean, reusable backend service module (sendMessage, sendPdf, sendInvoi
         </div>
 
         <div class="card">
+          <div class="card-title" style="margin-bottom:14px;">Access Codes (Startup Gate)</div>
+          <div class="small muted" style="margin-bottom:10px;">Manage hashed access codes used to unlock this gateway on new or locked devices. Expired or revoked codes are rejected immediately.</div>
+          <form id="ac-create-form" class="grid-3" style="align-items:end; margin-bottom:12px;">
+            <div class="field"><label>Label</label><input id="ac-label" placeholder="e.g. Mobile Phone Code" required /></div>
+            <div class="field"><label>Custom Code (optional, min 6)</label><input id="ac-code" type="password" placeholder="Leave blank to auto-generate" autocomplete="new-password" /></div>
+            <div class="row" style="gap:8px; align-items:end;">
+              <div class="field" style="flex:1;"><label>Expiry Days</label><input id="ac-days" type="number" min="0" placeholder="0 = never" /></div>
+              <button type="submit" class="btn btn-gold">Create</button>
+            </div>
+          </form>
+          <div id="access-codes-list" class="small muted">Loading access codes...</div>
+        </div>
+
+        <div class="card">
           <div class="card-title" style="margin-bottom:14px;">Trusted Devices</div>
           <div id="trusted-devices-list" class="small muted">Loading authorized devices...</div>
         </div>
@@ -2206,6 +2539,67 @@ Create a clean, reusable backend service module (sendMessage, sendPdf, sendInvoi
       }
     };
 
+    // Load Access Codes list
+    $("#ac-create-form").onsubmit = async (e) => {
+      e.preventDefault();
+      const body = {
+        label: $("#ac-label").value.trim(),
+        code: $("#ac-code").value.trim(),
+        expires_in_days: $("#ac-days").value ? Number($("#ac-days").value) : null,
+      };
+      const cr = await api("/api/admin/access-codes", { method: "POST", body });
+      if (!cr.ok) { toast(cr.data.message || "Could not create access code.", "err"); return; }
+      $("#ac-label").value = "";
+      $("#ac-code").value = "";
+      $("#ac-days").value = "";
+      openModal({
+        title: "Access Code Created — Save Now",
+        bodyHtml: `<div class="stack-sm"><div class="alert alert-warn">${esc(cr.data.warning)}</div><input type="text" readonly class="mono" value="${esc(cr.data.plain_code)}" /></div>`,
+        footerHtml: `<button class="btn btn-gold" id="ac-copy-btn">Copy Code</button><button class="btn btn-cream" id="ac-done-btn">Done</button>`,
+        onMount: () => {
+          $("#ac-copy-btn").onclick = () => copyText(cr.data.plain_code, "Access code copied!");
+          $("#ac-done-btn").onclick = () => { closeModal(); renderSettings(); };
+        },
+      });
+    };
+
+    api("/api/admin/access-codes").then((ar) => {
+      const box = $("#access-codes-list");
+      if (!box) return;
+      const codes = (ar.ok && ar.data.access_codes) || [];
+      if (!codes.length) {
+        box.textContent = ar.data?.env_unlock_configured
+          ? "Configured via environment variable ND_UNLOCK_CODE_HASH."
+          : "No database access codes created yet.";
+        return;
+      }
+      box.innerHTML = codes.map((c) => `
+        <div class="row-between" style="padding:8px 0; border-bottom:1px solid var(--border);">
+          <div>
+            <strong>${esc(c.label)}</strong>
+            <span class="pill ${c.is_active ? "pill-ok" : "pill-err"}" style="margin-left:6px;">${c.is_active ? "Active" : "Revoked"}</span>
+            <div class="small muted">Expires: ${c.expires_at ? fmtDate(c.expires_at) : "Never"} • Last used: ${fmtDate(c.last_used_at)}</div>
+          </div>
+          <div class="row" style="gap:6px;">
+            ${c.is_active ? `<button type="button" class="btn btn-outline btn-sm" data-revoke-ac="${esc(c.id)}">Revoke</button>` : ""}
+            <button type="button" class="btn btn-danger btn-sm" data-del-ac="${esc(c.id)}">Delete</button>
+          </div>
+        </div>
+      `).join("");
+      $$("[data-revoke-ac]").forEach((btn) => {
+        btn.onclick = async () => {
+          const rv = await api(`/api/admin/access-codes/${btn.dataset.revokeAc}/revoke`, { method: "POST" });
+          if (rv.ok) { toast("Access code revoked.", "ok"); renderSettings(); }
+        };
+      });
+      $$("[data-del-ac]").forEach((btn) => {
+        btn.onclick = async () => {
+          const dv = await api(`/api/admin/access-codes/${btn.dataset.delAc}`, { method: "DELETE" });
+          if (dv.ok) { toast("Access code deleted.", "ok"); renderSettings(); }
+        };
+      });
+    });
+
     // Load Trusted Devices list
     api("/api/admin/auth/devices").then((dr) => {
       const box = $("#trusted-devices-list");
@@ -2219,7 +2613,6 @@ Create a clean, reusable backend service module (sendMessage, sendPdf, sendInvoi
         <div class="row-between" style="padding:8px 0; border-bottom:1px solid var(--border);">
           <div>
             <strong>${esc(d.device_name || "Authorized Device")}</strong>
-            ${d.github_login ? `<span class="pill pill-neutral" style="margin-left:6px;">${esc(d.github_login)}</span>` : ""}
             <div class="small muted">Last used: ${fmtDate(d.last_used_at)} • Expires: ${fmtDate(d.expires_at)}</div>
           </div>
           <button type="button" class="btn btn-danger btn-sm" data-revoke-dev="${esc(d.id)}">Revoke</button>
@@ -2264,10 +2657,9 @@ Create a clean, reusable backend service module (sendMessage, sendPdf, sendInvoi
         state.admin = r.data.admin;
         showApp();
       } else {
-        showAuth(Boolean(r.data.needs_setup), {
+        showAuth(Boolean(r.data.needs_access_setup), {
+          needsAccessSetup: Boolean(r.data.needs_access_setup),
           needsDeviceUnlock: Boolean(r.data.needs_device_unlock),
-          githubOnly: Boolean(r.data.github_only),
-          githubOauthEnabled: Boolean(r.data.github_oauth_enabled),
         });
       }
     } finally {
@@ -2289,19 +2681,6 @@ Create a clean, reusable backend service module (sendMessage, sendPdf, sendInvoi
     toast("Internet connection restored.", "ok");
   });
   syncOfflineBanner();
-
-  // Disable right-click and common view-source/inspect shortcuts
-  document.addEventListener("contextmenu", (e) => e.preventDefault());
-  document.addEventListener("keydown", (e) => {
-    const k = (e.key || "").toLowerCase();
-    if (
-      e.key === "F12" ||
-      (e.ctrlKey && e.shiftKey && (k === "i" || k === "j" || k === "c")) ||
-      (e.ctrlKey && (k === "u" || k === "s"))
-    ) {
-      e.preventDefault();
-    }
-  });
 
   boot();
 })();

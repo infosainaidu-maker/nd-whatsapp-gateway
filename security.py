@@ -72,6 +72,46 @@ def generate_session_token() -> tuple[str, str]:
     return token, hash_token(token)
 
 
+def generate_request_id() -> str:
+    """Generate a traceable request ID for API responses and logs."""
+    return f"req_{secrets.token_hex(8)}"
+
+
+def generate_webhook_secret() -> str:
+    """Generate a random HMAC-SHA256 signing secret for webhooks."""
+    return f"whsec_{secrets.token_urlsafe(24)}"
+
+
+def sign_webhook_payload(secret: str, raw_body: bytes) -> str:
+    """Compute HMAC-SHA256 webhook signature header value ('sha256=<hex>')."""
+    digest = hmac.new(secret.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
+    return f"sha256={digest}"
+
+
+def verify_webhook_signature(secret: str, raw_body: bytes, signature_header: str) -> bool:
+    """Constant-time verification of an incoming webhook signature."""
+    if not secret or not signature_header:
+        return False
+    expected = sign_webhook_payload(secret, raw_body)
+    return hmac.compare_digest(expected, signature_header.strip())
+
+
+_REDACT_PATTERNS = (
+    re.compile(r"(ndwhatsapp_[A-Za-z0-9_-]{4})[A-Za-z0-9_-]+"),
+    re.compile(r"(ND_LIVE_[A-Za-z0-9_-]{4})[A-Za-z0-9_-]+"),
+    re.compile(r"(whsec_[A-Za-z0-9_-]{4})[A-Za-z0-9_-]+"),
+    re.compile(r"(Bearer\s+)[A-Za-z0-9._-]+", re.IGNORECASE),
+)
+
+
+def redact_secrets(text: str) -> str:
+    """Redact API keys, webhook secrets, and bearer tokens before writing logs."""
+    out = str(text or "")
+    for pat in _REDACT_PATTERNS:
+        out = pat.sub(r"\1***REDACTED***", out)
+    return out
+
+
 def generate_otp_code(length: int = 6) -> str:
     """Generate a cryptographically random numeric OTP."""
     length = max(4, min(8, int(length)))

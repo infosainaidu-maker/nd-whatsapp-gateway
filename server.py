@@ -26,16 +26,10 @@ from typing import Any
 from config import (
     ADMIN_SESSION_TTL_HOURS,
     ALLOW_CORS_ORIGINS,
-    ALLOWED_GITHUB_LOGIN,
     APP_NAME,
     APP_VERSION,
     BRAND_NAME,
     DEVICE_UNLOCK_ENABLED,
-    GITHUB_CLIENT_ID,
-    GITHUB_CLIENT_SECRET,
-    GITHUB_LOGIN_REQUIRED,
-    GITHUB_OAUTH_ENABLED,
-    GITHUB_REDIRECT_URI,
     IS_FROZEN_EXE,
     MAX_BODY_BYTES,
     OPERATING_MODE,
@@ -43,6 +37,8 @@ from config import (
     RUNTIME_DIR,
     STATIC_DIR,
     UNLOCK_CODE_HASH,
+    WEBHOOK_DEFAULT_SECRET,
+    WEBHOOK_TIMEOUT_SECONDS,
 )
 from database import Database, utc_now_iso
 from device_auth import clear_local_device_token, load_local_device_token, save_local_device_token
@@ -52,20 +48,24 @@ from security import (
     SlidingWindowRateLimiter,
     generate_api_key,
     generate_otp_code,
+    generate_request_id,
     generate_session_token,
+    generate_webhook_secret,
     hash_otp,
     hash_password,
     hash_token,
     normalize_phone,
+    redact_secrets,
+    sign_webhook_payload,
     verify_otp_hash,
     verify_password,
+    verify_webhook_signature,
 )
 from whatsapp_service import WhatsAppWebService
 
 SESSION_COOKIE_NAME = "nd_wa_session"
 DEVICE_UNLOCK_COOKIE = "nd_device_unlocked"
 DEVICE_TOKEN_COOKIE = "nd_device_token"
-OAUTH_STATE_COOKIE = "nd_oauth_state"
 
 mimetypes.add_type("text/javascript", ".js")
 mimetypes.add_type("text/css", ".css")
@@ -89,6 +89,120 @@ class GatewayContext:
         host = headers.get("Host", "localhost:8787")
         proto = headers.get("X-Forwarded-Proto", "http")
         return f"{proto}://{host}/api/v1"
+
+    def dispatch_webhook_event(self, event_type: str, data: dict[str, Any], event_id: str | None = None) -> str:
+        """Asynchronously send HMAC-SHA256 signed webhook events to subscribed active webhooks."""
+        import secrets as _secrets
+        eid = event_id or f"evt_{_secrets.token_hex(8)}"
+        payload = {
+            "event_id": eid,
+            "event": event_type,
+            "timestamp": utc_now_iso(),
+            "version": APP_VERSION,
+            "data": data,
+        }
+        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        hooks = self.db.list_webhooks(include_secret=True)
+        targets = [
+            h for h in hooks
+            if h.get("is_active") and (event_type in (h.get("events") or []) or "*" in (h.get("events") or []))
+        ]
+        if not targets:
+            return eid
+
+        def _send_all() -> None:
+            for h in targets:
+                wh_id = h["id"]
+                ev_key = f"{eid}:{wh_id}"
+                url = str(h.get("url") or "").strip()
+                secret = str(h.get("secret") or WEBHOOK_DEFAULT_SECRET or "")
+                sig = sign_webhook_payload(secret, raw) if secret else ""
+                headers = {
+                    "Content-Type": "application/json",
+                    "User-Agent": f"NDWhatsAppGateway/{APP_VERSION}",
+                    "X-ND-Event": event_type,
+                    "X-ND-Event-Id": eid,
+                }
+                if sig:
+                    headers["X-ND-Signature-256"] = sig
+                try:
+                    req = urllib.request.Request(url, data=raw, headers=headers, method="POST")
+                    with urllib.request.urlopen(req, timeout=WEBHOOK_TIMEOUT_SECONDS) as resp:
+                        code = int(resp.status)
+                    self.db.touch_webhook_delivery(wh_id, code, None)
+                    self.db.record_webhook_event(
+                        event_id=ev_key,
+                        event_type=event_type,
+                        webhook_id=wh_id,
+                        direction="outbound",
+                        payload_json=raw.decode("utf-8", errors="ignore"),
+                        status="delivered",
+                        http_status=code,
+                    )
+                except Exception as exc:
+                    err_txt = redact_secrets(str(exc))[:240]
+                    code = getattr(exc, "code", None)
+                    self.db.touch_webhook_delivery(wh_id, code, err_txt)
+                    self.db.record_webhook_event(
+                        event_id=ev_key,
+                        event_type=event_type,
+                        webhook_id=wh_id,
+                        direction="outbound",
+                        payload_json=raw.decode("utf-8", errors="ignore"),
+                        status="failed",
+                        http_status=code,
+                        error_message=err_txt,
+                    )
+
+        threading.Thread(target=_send_all, daemon=True).start()
+        return eid
+
+
+def _parse_multipart_form_data(content_type: str, raw_body: bytes) -> tuple[dict[str, str], dict[str, dict[str, Any]], str | None]:
+    """Pure-stdlib multipart/form-data parser (no deprecated cgi module)."""
+    m = re.search(r'boundary=(?:"([^"]+)"|([^;\s]+))', content_type or "", re.IGNORECASE)
+    if not m:
+        return {}, {}, "Missing multipart boundary in Content-Type header."
+    boundary = (m.group(1) or m.group(2)).encode("latin-1")
+    delim = b"--" + boundary
+    parts = raw_body.split(delim)
+    fields: dict[str, str] = {}
+    files: dict[str, dict[str, Any]] = {}
+    for part in parts[1:]:
+        if part.startswith(b"--"):
+            break
+        if part.startswith(b"\r\n"):
+            part = part[2:]
+        elif part.startswith(b"\n"):
+            part = part[1:]
+        sep = b"\r\n\r\n"
+        idx = part.find(sep)
+        if idx == -1:
+            sep = b"\n\n"
+            idx = part.find(sep)
+        if idx == -1:
+            continue
+        hdr_raw = part[:idx].decode("utf-8", errors="ignore")
+        body = part[idx + len(sep):]
+        if body.endswith(b"\r\n"):
+            body = body[:-2]
+        elif body.endswith(b"\n"):
+            body = body[:-1]
+        cd_match = re.search(r'Content-Disposition:.*?name="([^"]+)"', hdr_raw, re.IGNORECASE)
+        if not cd_match:
+            continue
+        field_name = cd_match.group(1)
+        fn_match = re.search(r'filename="([^"]*)"', hdr_raw, re.IGNORECASE)
+        ct_match = re.search(r'Content-Type:\s*([^\r\n;]+)', hdr_raw, re.IGNORECASE)
+        if fn_match:
+            files[field_name] = {
+                "filename": os.path.basename(fn_match.group(1)) or "upload.bin",
+                "content_type": (ct_match.group(1).strip() if ct_match else "application/octet-stream"),
+                "data": body,
+            }
+        else:
+            fields[field_name] = body.decode("utf-8", errors="replace").strip()
+    return fields, files, None
 
 
 def _stage_clean_temp_file(filename: str, data: bytes) -> tuple[str, str]:
@@ -139,7 +253,11 @@ def make_handler(ctx: GatewayContext):
                     self.send_header("Access-Control-Allow-Origin", "*")
                 self.send_header(
                     "Access-Control-Allow-Headers",
-                    "Content-Type, Authorization, X-API-Key, Idempotency-Key",
+                    "Content-Type, Authorization, X-API-Key, Idempotency-Key, X-Request-ID, X-ND-Signature-256, X-ND-Event-Id",
+                )
+                self.send_header(
+                    "Access-Control-Expose-Headers",
+                    "X-Request-ID, X-RateLimit-Remaining, Retry-After",
                 )
                 self.send_header(
                     "Access-Control-Allow-Methods",
@@ -257,28 +375,20 @@ def make_handler(ctx: GatewayContext):
                     self.send_header(k, v)
             self.end_headers()
 
-        def _oauth_redirect_uri(self) -> str:
-            if GITHUB_REDIRECT_URI:
-                return GITHUB_REDIRECT_URI
-            configured = (ctx.db.get_setting("gateway_base_url", "") or PUBLIC_BASE_URL).strip().rstrip("/")
-            if configured:
-                origin = configured[:-7] if configured.endswith("/api/v1") else configured
-                return f"{origin}/api/admin/auth/github/callback"
-            host = self.headers.get("Host", "localhost:8787")
-            proto = "https" if self._is_https() else "http"
-            return f"{proto}://{host}/api/admin/auth/github/callback"
+        def _is_access_gate_active(self) -> bool:
+            """Return True whenever an env unlock hash OR DB access code exists (or on first run)."""
+            return bool(DEVICE_UNLOCK_ENABLED or ctx.db.has_any_access_code(active_only=False))
 
         def _is_device_unlocked(self) -> bool:
-            if not DEVICE_UNLOCK_ENABLED:
-                return True
             dev_cookie = (self._cookie_value(DEVICE_TOKEN_COOKIE) or "").strip()
             if dev_cookie and ctx.db.get_trusted_device(hash_token(dev_cookie)):
                 return True
-            cookie_val = (self._cookie_value(DEVICE_UNLOCK_COOKIE) or "").strip()
-            if cookie_val:
-                expected = hmac.new(UNLOCK_CODE_HASH.encode("utf-8"), b"nd-device-unlock-v1", "sha256").hexdigest()
-                if hmac.compare_digest(cookie_val, expected):
-                    return True
+            if UNLOCK_CODE_HASH:
+                cookie_val = (self._cookie_value(DEVICE_UNLOCK_COOKIE) or "").strip()
+                if cookie_val:
+                    expected = hmac.new(UNLOCK_CODE_HASH.encode("utf-8"), b"nd-device-unlock-v1", "sha256").hexdigest()
+                    if hmac.compare_digest(cookie_val, expected):
+                        return True
             local_dev = load_local_device_token(RUNTIME_DIR)
             if local_dev and local_dev.get("device_token"):
                 rec = ctx.db.get_trusted_device(hash_token(str(local_dev["device_token"])))
@@ -286,6 +396,36 @@ def make_handler(ctx: GatewayContext):
                     ctx.db.touch_trusted_device(rec["id"])
                     return True
             return False
+
+        def _verify_access_code_candidate(self, candidate: str) -> tuple[bool, str | None]:
+            """Validate candidate access code against env hash and DB access_codes table.
+
+            Returns (valid, error_message). Rejects invalid, expired, and revoked codes.
+            """
+            code = (candidate or "").strip()
+            if not code:
+                return False, "Access code is required."
+            if UNLOCK_CODE_HASH:
+                if hmac.compare_digest(hash_token(code), UNLOCK_CODE_HASH):
+                    return True, None
+            now_iso = utc_now_iso()
+            saw_expired = False
+            saw_revoked = False
+            for rec in ctx.db.get_active_access_codes_for_verify():
+                if verify_otp_hash(code, rec["code_salt"], rec["code_hash"]):
+                    if not rec["is_active"] or rec.get("revoked_at"):
+                        saw_revoked = True
+                        continue
+                    if rec.get("expires_at") and rec["expires_at"] <= now_iso:
+                        saw_expired = True
+                        continue
+                    ctx.db.touch_access_code(rec["id"])
+                    return True, None
+            if saw_revoked:
+                return False, "This access code has been revoked."
+            if saw_expired:
+                return False, "This access code has expired."
+            return False, "Invalid access code. Access denied."
 
         def _extract_idempotency_key(self, data: dict[str, Any] | None = None) -> str | None:
             hdr = (self.headers.get("Idempotency-Key") or "").strip()
@@ -398,6 +538,25 @@ def make_handler(ctx: GatewayContext):
                     sent_at=send_res.get("sent_at"),
                     state_details=json.dumps(states),
                 ) or msg_rec
+                ctx.db.upsert_inbox_message(
+                    wa_message_id=updated["id"],
+                    direction="out",
+                    contact_name="",
+                    phone=f"+{to_digits}",
+                    body=caption or f"[{body_prefix}: {validated.filename}]",
+                    media_filename=validated.filename,
+                    media_type=validated.media_kind,
+                    status="sent",
+                    event_ts=updated.get("sent_at"),
+                )
+                ctx.dispatch_webhook_event("message.status", {
+                    "message_id": updated["id"],
+                    "to": updated["recipient"],
+                    "status": "sent",
+                    "kind": validated.media_kind,
+                    "filename": validated.filename,
+                    "reference_id": ref,
+                })
                 return (
                     200,
                     {
@@ -424,6 +583,25 @@ def make_handler(ctx: GatewayContext):
                     error_message=err_msg,
                     state_details=json.dumps(states),
                 ) or msg_rec
+                ctx.db.upsert_inbox_message(
+                    wa_message_id=updated["id"],
+                    direction="out",
+                    contact_name="",
+                    phone=f"+{to_digits}",
+                    body=caption or f"[{body_prefix}: {validated.filename}]",
+                    media_filename=validated.filename,
+                    media_type=validated.media_kind,
+                    status="sent_unconfirmed",
+                    event_ts=updated.get("created_at"),
+                )
+                ctx.dispatch_webhook_event("message.status", {
+                    "message_id": updated["id"],
+                    "to": updated["recipient"],
+                    "status": "sent_unconfirmed",
+                    "kind": validated.media_kind,
+                    "filename": validated.filename,
+                    "reference_id": ref,
+                })
                 return (
                     202,
                     {
@@ -452,6 +630,14 @@ def make_handler(ctx: GatewayContext):
                 error_message=err_msg,
                 state_details=json.dumps(states),
             ) or msg_rec
+            ctx.dispatch_webhook_event("message.status", {
+                "message_id": updated["id"],
+                "to": updated["recipient"],
+                "status": "failed",
+                "error_code": err_code,
+                "kind": validated.media_kind,
+                "filename": validated.filename,
+            })
             http_status = 503 if err_code in ("whatsapp_not_connected", "browser_closed") else 502
             return (
                 http_status,
@@ -597,6 +783,49 @@ def make_handler(ctx: GatewayContext):
         def _handle_api_v1(self, method: str, path: str, query: dict[str, list[str]]) -> None:
             t0 = time.monotonic()
             ip = self._client_ip()
+            req_id = (self.headers.get("X-Request-ID") or "").strip()[:64] or generate_request_id()
+
+            # Signed inbound webhook endpoint (authenticates via X-ND-Signature-256)
+            if path == "/api/v1/webhooks/inbound" and method == "POST":
+                try:
+                    length = int(self.headers.get("Content-Length", "0") or "0")
+                except ValueError:
+                    self._send_json(400, {"ok": False, "request_id": req_id, "error": "invalid_content_length", "message": "Invalid Content-Length."})
+                    return
+                if length <= 0 or length > MAX_BODY_BYTES:
+                    self._send_json(400, {"ok": False, "request_id": req_id, "error": "invalid_payload_size", "message": "Empty or oversized payload."})
+                    return
+                raw_body = self.rfile.read(length)
+                self._body_consumed = True
+                sig_hdr = (self.headers.get("X-ND-Signature-256") or "").strip()
+                secret = WEBHOOK_DEFAULT_SECRET or ctx.db.get_setting("webhook_inbound_secret", "")
+                if not secret:
+                    self._send_json(503, {"ok": False, "request_id": req_id, "error": "webhook_secret_not_configured", "message": "Configure ND_WEBHOOK_SECRET to accept signed inbound webhooks."})
+                    return
+                if not verify_webhook_signature(secret, raw_body, sig_hdr):
+                    self._send_json(401, {"ok": False, "request_id": req_id, "error": "invalid_signature", "message": "Invalid X-ND-Signature-256 signature."})
+                    return
+                try:
+                    evt_data = json.loads(raw_body.decode("utf-8"))
+                except Exception:
+                    self._send_json(400, {"ok": False, "request_id": req_id, "error": "invalid_json", "message": "Malformed JSON payload."})
+                    return
+                event_id = str(evt_data.get("event_id") or self.headers.get("X-ND-Event-Id") or req_id).strip()[:128]
+                event_type = str(evt_data.get("event") or "inbound.event").strip()[:64]
+                inserted = ctx.db.record_webhook_event(
+                    event_id=event_id,
+                    event_type=event_type,
+                    direction="inbound",
+                    payload_json=raw_body.decode("utf-8", errors="ignore"),
+                    status="accepted",
+                    http_status=200,
+                )
+                if not inserted:
+                    self._send_json(200, {"ok": True, "request_id": req_id, "event_id": event_id, "duplicate_prevented": True})
+                    return
+                self._send_json(200, {"ok": True, "request_id": req_id, "event_id": event_id, "event": event_type, "status": "accepted"})
+                return
+
             key_rec, auth_err, auth_status = self._authenticate_api_v1()
 
             def reply(status: int, body: dict[str, Any], error_code: str | None = None, extra_headers: dict[str, str] | None = None) -> None:
@@ -611,7 +840,13 @@ def make_handler(ctx: GatewayContext):
                     api_key_id=key_rec.get("id") if isinstance(key_rec, dict) else None,
                     error_code=error_code,
                 )
-                self._send_json(status, body, extra_headers=extra_headers)
+                body.setdefault("request_id", req_id)
+                hdrs = {"X-Request-ID": req_id}
+                if isinstance(key_rec, dict) and "_rate_remaining" in key_rec:
+                    hdrs["X-RateLimit-Remaining"] = str(key_rec["_rate_remaining"])
+                if extra_headers:
+                    hdrs.update(extra_headers)
+                self._send_json(status, body, extra_headers=hdrs)
 
             if auth_err:
                 if auth_err == "rate_limit_exceeded" and isinstance(key_rec, dict):
@@ -768,6 +1003,22 @@ def make_handler(ctx: GatewayContext):
                         idempotency_key=idem_key,
                         sent_at=send_res.get("sent_at"),
                     )
+                    ctx.db.upsert_inbox_message(
+                        wa_message_id=msg_rec["id"],
+                        direction="out",
+                        contact_name="",
+                        phone=f"+{to_digits}",
+                        body=message,
+                        status="sent",
+                        event_ts=msg_rec.get("sent_at"),
+                    )
+                    ctx.dispatch_webhook_event("message.status", {
+                        "message_id": msg_rec["id"],
+                        "to": msg_rec["recipient"],
+                        "status": "sent",
+                        "kind": "text",
+                        "reference_id": ref_id,
+                    })
                     reply(
                         200,
                         {
@@ -793,6 +1044,13 @@ def make_handler(ctx: GatewayContext):
                         reference_id=ref_id,
                         error_message=err_msg,
                     )
+                    ctx.dispatch_webhook_event("message.status", {
+                        "message_id": msg_rec["id"],
+                        "to": msg_rec["recipient"],
+                        "status": "failed",
+                        "error_code": err_code,
+                        "kind": "text",
+                    })
                     http_status = 503 if err_code in ("whatsapp_not_connected", "browser_closed") else 502
                     reply(
                         http_status,
@@ -828,7 +1086,41 @@ def make_handler(ctx: GatewayContext):
                 return
 
             if path == "/api/v1/documents/send" and method == "POST":
-                data, err = self._read_json()
+                ctype = (self.headers.get("Content-Type") or "").lower()
+                if ctype.startswith("multipart/form-data"):
+                    try:
+                        length = int(self.headers.get("Content-Length", "0") or "0")
+                    except ValueError:
+                        reply(400, {"ok": False, "error": "invalid_content_length", "message": "Invalid Content-Length."}, error_code="invalid_content_length")
+                        return
+                    if length <= 0 or length > MAX_BODY_BYTES:
+                        reply(400, {"ok": False, "error": "invalid_payload_size", "message": "Upload empty or exceeds max limit."}, error_code="invalid_payload_size")
+                        return
+                    raw_body = self.rfile.read(length)
+                    self._body_consumed = True
+                    fields, files, mp_err = _parse_multipart_form_data(self.headers.get("Content-Type", ""), raw_body)
+                    if mp_err:
+                        reply(400, {"ok": False, "error": "invalid_multipart", "message": mp_err}, error_code="invalid_multipart")
+                        return
+                    up = files.get("file") or (next(iter(files.values())) if files else None)
+                    if not up:
+                        reply(400, {"ok": False, "error": "missing_document", "message": "Multipart upload must include a 'file' field."}, error_code="missing_document")
+                        return
+                    data = {
+                        "to": fields.get("to", ""),
+                        "caption": fields.get("caption") or fields.get("message") or "",
+                        "filename": fields.get("filename") or up["filename"],
+                        "mime_type": fields.get("mime_type") or up["content_type"],
+                        "reference_id": fields.get("reference_id", ""),
+                        "idempotency_key": fields.get("idempotency_key", ""),
+                    }
+                    file_bytes = up["data"]
+                    err = None
+                    is_multipart = True
+                else:
+                    data, err = self._read_json()
+                    file_bytes = None
+                    is_multipart = False
                 if err or data is None:
                     reply(400, {"ok": False, "error": "invalid_json", "message": err}, error_code="invalid_json")
                     return
@@ -838,9 +1130,10 @@ def make_handler(ctx: GatewayContext):
                     return
                 caption = str(data.get("caption") or data.get("message") or "").strip()
                 filename = str(data.get("filename", "")).strip()
-                file_bytes: bytes | None = None
                 declared_mime: str | None = str(data.get("mime_type", "")).strip() or None
-                if data.get("invoice") and isinstance(data["invoice"], dict):
+                if is_multipart:
+                    pass
+                elif data.get("invoice") and isinstance(data["invoice"], dict):
                     profile_id = str(data.get("profile_id", "")).strip()
                     saved_profile = ctx.db.get_business_profile(profile_id) if profile_id else {}
                     inline_profile = data.get("business") if isinstance(data.get("business"), dict) else {}
@@ -1100,319 +1393,197 @@ def make_handler(ctx: GatewayContext):
         # ---------- Admin Dashboard API ----------
 
         def _handle_admin(self, method: str, path: str, query: dict[str, list[str]]) -> None:
-            # Public Auth Endpoints
+            # Public Auth Endpoints (V29: Access-Code + Trusted Device only; GitHub login removed)
             if path == "/api/admin/auth/state" and method == "GET":
                 ctx.db.purge_expired_sessions()
-                has_admin = ctx.db.has_admin()
                 token = self._extract_session_token()
                 admin = ctx.db.get_session_admin(hash_token(token)) if token else None
-                device_unlocked = self._is_device_unlocked()
-                locked = DEVICE_UNLOCK_ENABLED and (not device_unlocked) and (admin is None)
-                if locked:
+                if admin is not None:
                     self._send_json(
                         200,
                         {
                             "ok": True,
-                            "needs_device_unlock": True,
-                            "device_unlocked": False,
-                            "authenticated": False,
+                            "needs_access_code": False,
+                            "needs_access_setup": False,
+                            "needs_device_unlock": False,
+                            "device_unlocked": True,
+                            "authenticated": True,
+                            "admin": admin,
+                            "brand": BRAND_NAME,
+                            "app_name": APP_NAME,
+                            "version": APP_VERSION,
+                            "mode": OPERATING_MODE,
+                            "meta_cloud_required": False,
                         },
                     )
                     return
-                # Auto-restore session from valid local trusted device credential (avoids repeated GitHub/unlock prompts)
-                if admin is None and device_unlocked:
+
+                # Auto-restore session from valid trusted-device token (avoids repeated access-code prompts)
+                device_unlocked = self._is_device_unlocked()
+                if device_unlocked:
                     local_dev = load_local_device_token(RUNTIME_DIR)
                     dev_rec = (
                         ctx.db.get_trusted_device(hash_token(str(local_dev["device_token"])))
                         if local_dev and local_dev.get("device_token")
                         else None
                     )
+                    if not dev_rec:
+                        dev_cookie = (self._cookie_value(DEVICE_TOKEN_COOKIE) or "").strip()
+                        if dev_cookie:
+                            dev_rec = ctx.db.get_trusted_device(hash_token(dev_cookie))
                     if dev_rec:
-                        bypass_gh = IS_FROZEN_EXE or not GITHUB_LOGIN_REQUIRED
-                        target_user = dev_rec.get("github_login") or ("local_owner" if bypass_gh else "")
-                        if target_user:
-                            restored = ctx.db.get_admin_by_username(target_user)
-                            if restored:
-                                raw_tok, tok_hash = generate_session_token()
-                                ctx.db.create_session(restored["id"], tok_hash, ADMIN_SESSION_TTL_HOURS, self._client_ip(), self.headers.get("User-Agent", ""))
-                                secure_flag = "; Secure" if self._is_https() else ""
-                                sess_cookie = f"{SESSION_COOKIE_NAME}={raw_tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age={ADMIN_SESSION_TTL_HOURS * 3600}{secure_flag}"
-                                self._send_json(
-                                    200,
-                                    {
-                                        "ok": True,
-                                        "needs_device_unlock": False,
-                                        "device_unlocked": True,
-                                        "github_oauth_enabled": GITHUB_OAUTH_ENABLED,
-                                        "github_only": bool(GITHUB_LOGIN_REQUIRED and not IS_FROZEN_EXE),
-                                        "needs_setup": False,
-                                        "authenticated": True,
-                                        "device_restored": True,
-                                        "admin": {
-                                            "id": restored["id"],
-                                            "username": restored["username"],
-                                            "full_name": restored["full_name"],
-                                        },
-                                        "brand": BRAND_NAME,
-                                        "app_name": APP_NAME,
-                                        "version": APP_VERSION,
-                                        "mode": OPERATING_MODE,
-                                        "github_required": False,
-                                        "meta_cloud_required": False,
-                                    },
-                                    extra_headers={"Set-Cookie": sess_cookie},
-                                )
-                                return
-                # Bypass GitHub Sign-In by default (EXE, source, and Render) unless ND_FORCE_GITHUB_OAUTH=true
-                if (IS_FROZEN_EXE or not GITHUB_LOGIN_REQUIRED) and admin is None:
-                    print(f"[AUTH] Local session established (mode={OPERATING_MODE}, github_oauth=optional)")
-                    local_admin = ctx.db.get_admin_by_username("local_owner")
-                    if not local_admin:
-                        import secrets as _secrets
-                        local_admin = ctx.db.create_admin("local_owner", "Owner", hash_password(_secrets.token_urlsafe(32)))
-                    raw_tok, tok_hash = generate_session_token()
-                    ctx.db.create_session(local_admin["id"], tok_hash, ADMIN_SESSION_TTL_HOURS, self._client_ip(), self.headers.get("User-Agent", ""))
-                    secure_flag = "; Secure" if self._is_https() else ""
-                    sess_cookie = f"{SESSION_COOKIE_NAME}={raw_tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age={ADMIN_SESSION_TTL_HOURS * 3600}{secure_flag}"
-                    self._send_json(
-                        200,
-                        {
-                            "ok": True,
-                            "needs_device_unlock": False,
-                            "device_unlocked": True,
-                            "github_oauth_enabled": False,
-                            "github_only": False,
-                            "needs_setup": False,
-                            "authenticated": True,
-                            "admin": {
-                                "id": local_admin["id"],
-                                "username": local_admin["username"],
-                                "full_name": local_admin["full_name"],
+                        target_user = dev_rec.get("github_login") or "local_owner"
+                        restored = ctx.db.get_admin_by_username(target_user) or ctx.db.get_admin_by_username("local_owner")
+                        if not restored:
+                            import secrets as _secrets
+                            restored = ctx.db.create_admin("local_owner", "Owner", hash_password(_secrets.token_urlsafe(32)))
+                        raw_tok, tok_hash = generate_session_token()
+                        ctx.db.create_session(restored["id"], tok_hash, ADMIN_SESSION_TTL_HOURS, self._client_ip(), self.headers.get("User-Agent", ""))
+                        secure_flag = "; Secure" if self._is_https() else ""
+                        sess_cookie = f"{SESSION_COOKIE_NAME}={raw_tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age={ADMIN_SESSION_TTL_HOURS * 3600}{secure_flag}"
+                        self._send_json(
+                            200,
+                            {
+                                "ok": True,
+                                "needs_access_code": False,
+                                "needs_access_setup": False,
+                                "needs_device_unlock": False,
+                                "device_unlocked": True,
+                                "authenticated": True,
+                                "device_restored": True,
+                                "admin": {
+                                    "id": restored["id"],
+                                    "username": restored["username"],
+                                    "full_name": restored["full_name"],
+                                },
+                                "brand": BRAND_NAME,
+                                "app_name": APP_NAME,
+                                "version": APP_VERSION,
+                                "mode": OPERATING_MODE,
+                                "meta_cloud_required": False,
                             },
-                            "brand": BRAND_NAME,
-                            "app_name": APP_NAME,
-                            "version": APP_VERSION,
-                            "mode": OPERATING_MODE,
-                            "github_required": False,
-                            "meta_cloud_required": False,
-                        },
-                        extra_headers={"Set-Cookie": sess_cookie},
-                    )
-                    return
+                            extra_headers={"Set-Cookie": sess_cookie},
+                        )
+                        return
+
+                # Show Access-Code screen (first-run setup if neither env hash nor DB code exists yet)
+                has_gate = self._is_access_gate_active()
                 self._send_json(
                     200,
                     {
                         "ok": True,
-                        "needs_device_unlock": False,
-                        "device_unlocked": device_unlocked,
-                        "github_oauth_enabled": GITHUB_OAUTH_ENABLED,
-                        "github_only": bool(GITHUB_LOGIN_REQUIRED and not IS_FROZEN_EXE),
-                        "needs_setup": False,
-                        "authenticated": admin is not None,
-                        "admin": admin,
+                        "needs_access_code": True,
+                        "needs_access_setup": not has_gate,
+                        "needs_device_unlock": has_gate,
+                        "device_unlocked": False,
+                        "authenticated": False,
                         "brand": BRAND_NAME,
                         "app_name": APP_NAME,
                         "version": APP_VERSION,
                         "mode": OPERATING_MODE,
-                        "github_required": bool(GITHUB_LOGIN_REQUIRED and not IS_FROZEN_EXE),
                         "meta_cloud_required": False,
                     },
                 )
                 return
 
-            if path == "/api/admin/auth/unlock" and method == "POST":
-                if not DEVICE_UNLOCK_ENABLED:
-                    self._send_json(200, {"ok": True, "unlocked": True})
+            if path == "/api/admin/auth/access-setup" and method == "POST":
+                if self._is_access_gate_active():
+                    self._send_json(403, {"ok": False, "error": "already_configured", "message": "An access code is already configured. Enter it to unlock."})
                     return
+                data, err = self._read_json()
+                if err or data is None:
+                    self._send_json(400, {"ok": False, "error": "invalid_json", "message": err})
+                    return
+                new_code = str(data.get("code", "")).strip()
+                label = str(data.get("label", "Owner Access Code")).strip() or "Owner Access Code"
+                if len(new_code) < 6:
+                    self._send_json(400, {"ok": False, "error": "weak_code", "message": "Access code must be at least 6 characters."})
+                    return
+                code_hash, code_salt = hash_otp(new_code)
+                ac_rec = ctx.db.create_access_code(label=label, code_hash=code_hash, code_salt=code_salt, expires_at=None)
+                import secrets as _secrets
+                local_admin = ctx.db.get_admin_by_username("local_owner")
+                if not local_admin:
+                    local_admin = ctx.db.create_admin("local_owner", "Owner", hash_password(_secrets.token_urlsafe(32)))
+                raw_dev_tok = _secrets.token_urlsafe(32)
+                ctx.db.create_trusted_device(
+                    hash_token(raw_dev_tok),
+                    device_name=self.headers.get("User-Agent", "Owner Device")[:80],
+                    github_login="local_owner",
+                )
+                save_local_device_token(raw_dev_tok, github_login="local_owner", runtime_dir=RUNTIME_DIR)
+                raw_tok, tok_hash = generate_session_token()
+                ctx.db.create_session(local_admin["id"], tok_hash, ADMIN_SESSION_TTL_HOURS, self._client_ip(), self.headers.get("User-Agent", ""))
+                secure_flag = "; Secure" if self._is_https() else ""
+                dev_cookie = f"{DEVICE_TOKEN_COOKIE}={raw_dev_tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age=315360000{secure_flag}"
+                sess_cookie = f"{SESSION_COOKIE_NAME}={raw_tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age={ADMIN_SESSION_TTL_HOURS * 3600}{secure_flag}"
+                raw = json.dumps({
+                    "ok": True,
+                    "unlocked": True,
+                    "authenticated": True,
+                    "access_code": ac_rec,
+                    "admin": {"id": local_admin["id"], "username": local_admin["username"], "full_name": local_admin["full_name"]},
+                }).encode("utf-8")
+                self.send_response(201)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self._set_common_headers(is_api=True)
+                self.send_header("Set-Cookie", dev_cookie)
+                self.send_header("Set-Cookie", sess_cookie)
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+
+            if path == "/api/admin/auth/unlock" and method == "POST":
                 data, err = self._read_json()
                 if err or data is None:
                     self._send_json(400, {"ok": False, "error": "invalid_json", "message": "Invalid request."})
                     return
                 candidate = str(data.get("code", "")).strip()
-                candidate_hash = hash_token(candidate)
-                if not candidate or not hmac.compare_digest(candidate_hash, UNLOCK_CODE_HASH):
-                    self._send_json(403, {"ok": False, "error": "invalid_code", "message": "Access denied."})
+                valid, v_err = self._verify_access_code_candidate(candidate)
+                if not valid:
+                    self._send_json(403, {"ok": False, "error": "invalid_code", "message": v_err or "Access denied."})
                     return
-                device_sig = hmac.new(UNLOCK_CODE_HASH.encode("utf-8"), b"nd-device-unlock-v1", "sha256").hexdigest()
                 secure_flag = "; Secure" if self._is_https() else ""
-                cookie = f"{DEVICE_UNLOCK_COOKIE}={device_sig}; Path=/; HttpOnly; SameSite=Lax; Max-Age=315360000{secure_flag}"
                 import secrets as _secrets
                 raw_dev_tok = _secrets.token_urlsafe(32)
-                bypass_gh = IS_FROZEN_EXE or not GITHUB_LOGIN_REQUIRED
                 ctx.db.create_trusted_device(
                     hash_token(raw_dev_tok),
                     device_name=self.headers.get("User-Agent", "Desktop")[:80],
-                    github_login="local_owner" if bypass_gh else "",
+                    github_login="local_owner",
                 )
-                save_local_device_token(raw_dev_tok, github_login="local_owner" if bypass_gh else "", runtime_dir=RUNTIME_DIR)
+                save_local_device_token(raw_dev_tok, github_login="local_owner", runtime_dir=RUNTIME_DIR)
                 dev_cookie = f"{DEVICE_TOKEN_COOKIE}={raw_dev_tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age=315360000{secure_flag}"
-                if bypass_gh:
-                    # EXE or source without GitHub OAuth: unlock code logs directly into dashboard
-                    local_admin = ctx.db.get_admin_by_username("local_owner")
-                    if not local_admin:
-                        local_admin = ctx.db.create_admin("local_owner", "Owner", hash_password(_secrets.token_urlsafe(32)))
-                    else:
-                        ctx.db.update_admin_login(local_admin["id"])
-                    raw_tok, tok_hash = generate_session_token()
-                    ctx.db.create_session(local_admin["id"], tok_hash, ADMIN_SESSION_TTL_HOURS, self._client_ip(), self.headers.get("User-Agent", ""))
-                    sess_cookie = f"{SESSION_COOKIE_NAME}={raw_tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age={ADMIN_SESSION_TTL_HOURS * 3600}{secure_flag}"
-                    raw = json.dumps({"ok": True, "unlocked": True, "authenticated": True}).encode("utf-8")
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json; charset=utf-8")
-                    self.send_header("Content-Length", str(len(raw)))
-                    self._set_common_headers(is_api=True)
-                    self.send_header("Set-Cookie", cookie)
-                    self.send_header("Set-Cookie", dev_cookie)
-                    self.send_header("Set-Cookie", sess_cookie)
-                    self.end_headers()
-                    self.wfile.write(raw)
-                    return
-                raw = json.dumps({"ok": True, "unlocked": True}).encode("utf-8")
+                local_admin = ctx.db.get_admin_by_username("local_owner")
+                if not local_admin:
+                    local_admin = ctx.db.create_admin("local_owner", "Owner", hash_password(_secrets.token_urlsafe(32)))
+                else:
+                    ctx.db.update_admin_login(local_admin["id"])
+                raw_tok, tok_hash = generate_session_token()
+                ctx.db.create_session(local_admin["id"], tok_hash, ADMIN_SESSION_TTL_HOURS, self._client_ip(), self.headers.get("User-Agent", ""))
+                sess_cookie = f"{SESSION_COOKIE_NAME}={raw_tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age={ADMIN_SESSION_TTL_HOURS * 3600}{secure_flag}"
+                extra_cookies = [("Set-Cookie", dev_cookie), ("Set-Cookie", sess_cookie)]
+                if UNLOCK_CODE_HASH:
+                    device_sig = hmac.new(UNLOCK_CODE_HASH.encode("utf-8"), b"nd-device-unlock-v1", "sha256").hexdigest()
+                    extra_cookies.append(("Set-Cookie", f"{DEVICE_UNLOCK_COOKIE}={device_sig}; Path=/; HttpOnly; SameSite=Lax; Max-Age=315360000{secure_flag}"))
+                raw = json.dumps({"ok": True, "unlocked": True, "authenticated": True, "admin": {"id": local_admin["id"], "username": local_admin["username"], "full_name": local_admin["full_name"]}}).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(raw)))
                 self._set_common_headers(is_api=True)
-                self.send_header("Set-Cookie", cookie)
-                self.send_header("Set-Cookie", dev_cookie)
+                for k, v in extra_cookies:
+                    self.send_header(k, v)
                 self.end_headers()
                 self.wfile.write(raw)
                 return
 
-            if path == "/api/admin/auth/github/start" and method == "GET":
-                if not GITHUB_OAUTH_ENABLED:
-                    self._redirect("/?auth_error=github_not_configured")
-                    return
-                if not self._is_device_unlocked():
-                    self._redirect("/?auth_error=device_locked")
-                    return
-                import secrets as _secrets
-                oauth_state = _secrets.token_urlsafe(24)
-                redirect_uri = self._oauth_redirect_uri()
-                params = urllib.parse.urlencode(
-                    {
-                        "client_id": GITHUB_CLIENT_ID,
-                        "redirect_uri": redirect_uri,
-                        "scope": "read:user user:email",
-                        "state": oauth_state,
-                    }
-                )
-                secure_flag = "; Secure" if self._is_https() else ""
-                state_cookie = f"{OAUTH_STATE_COOKIE}={oauth_state}; Path=/; HttpOnly; SameSite=Lax; Max-Age=600{secure_flag}"
-                self._redirect(
-                    f"https://github.com/login/oauth/authorize?{params}",
-                    extra_headers=[("Set-Cookie", state_cookie)],
-                )
-                return
-
-            if path == "/api/admin/auth/github/callback" and method == "GET":
-                if not GITHUB_OAUTH_ENABLED:
-                    self._redirect("/?auth_error=github_not_configured")
-                    return
-                if not self._is_device_unlocked():
-                    self._redirect("/?auth_error=device_locked")
-                    return
-                err_param = (query.get("error") or [""])[0].strip()
-                if err_param:
-                    self._redirect(f"/?auth_error={urllib.parse.quote(err_param)}")
-                    return
-                code = (query.get("code") or [""])[0].strip()
-                returned_state = (query.get("state") or [""])[0].strip()
-                expected_state = self._cookie_value(OAUTH_STATE_COOKIE) or ""
-                if not code or not returned_state or not expected_state or not hmac.compare_digest(returned_state, expected_state):
-                    self._redirect("/?auth_error=invalid_oauth_state")
-                    return
-                try:
-                    token_data = urllib.parse.urlencode(
-                        {
-                            "client_id": GITHUB_CLIENT_ID,
-                            "client_secret": GITHUB_CLIENT_SECRET,
-                            "code": code,
-                            "redirect_uri": self._oauth_redirect_uri(),
-                        }
-                    ).encode("utf-8")
-                    tok_req = urllib.request.Request(
-                        "https://github.com/login/oauth/access_token",
-                        data=token_data,
-                        headers={
-                            "Content-Type": "application/x-www-form-urlencoded",
-                            "Accept": "application/json",
-                            "User-Agent": "ND-WhatsApp-Gateway",
-                        },
-                        method="POST",
-                    )
-                    with urllib.request.urlopen(tok_req, timeout=15) as resp:
-                        tok_json = json.loads(resp.read().decode("utf-8"))
-                    access_token = tok_json.get("access_token", "")
-                    if not access_token:
-                        self._redirect("/?auth_error=token_exchange_failed")
-                        return
-
-                    info_req = urllib.request.Request(
-                        "https://api.github.com/user",
-                        headers={
-                            "Authorization": f"Bearer {access_token}",
-                            "Accept": "application/vnd.github+json",
-                            "User-Agent": "ND-WhatsApp-Gateway",
-                        },
-                    )
-                    with urllib.request.urlopen(info_req, timeout=15) as resp:
-                        profile = json.loads(resp.read().decode("utf-8"))
-
-                    gh_login = str(profile.get("login", "")).strip().lower()
-                    full_name = str(profile.get("name") or gh_login or "Owner").strip()
-                    if not gh_login:
-                        self._redirect("/?auth_error=github_auth_failed")
-                        return
-
-                    # Single-owner lock: allow ONLY the configured GitHub account (or first verified login)
-                    allowed_login = (ALLOWED_GITHUB_LOGIN or ctx.db.get_setting("allowed_github_login", "")).strip().lower()
-                    if allowed_login and gh_login != allowed_login:
-                        self._redirect("/?auth_error=unauthorized_github_account")
-                        return
-                    if not allowed_login:
-                        ctx.db.set_settings({"allowed_github_login": gh_login})
-
-                    admin = ctx.db.get_admin_by_username(gh_login)
-                    if not admin:
-                        import secrets as _secrets
-                        admin = ctx.db.create_admin(gh_login, full_name, hash_password(_secrets.token_urlsafe(32)))
-                    else:
-                        ctx.db.update_admin_login(admin["id"])
-
-                    raw_tok, tok_hash = generate_session_token()
-                    ctx.db.create_session(
-                        admin["id"],
-                        tok_hash,
-                        ADMIN_SESSION_TTL_HOURS,
-                        self._client_ip(),
-                        self.headers.get("User-Agent", ""),
-                    )
-                    import secrets as _secrets
-                    raw_dev_tok = _secrets.token_urlsafe(32)
-                    ctx.db.create_trusted_device(
-                        hash_token(raw_dev_tok),
-                        device_name=self.headers.get("User-Agent", "Browser")[:80],
-                        github_login=gh_login,
-                    )
-                    save_local_device_token(raw_dev_tok, github_login=gh_login, runtime_dir=RUNTIME_DIR)
-                    secure_flag = "; Secure" if self._is_https() else ""
-                    sess_cookie = (
-                        f"{SESSION_COOKIE_NAME}={raw_tok}; Path=/; HttpOnly; SameSite=Lax; "
-                        f"Max-Age={ADMIN_SESSION_TTL_HOURS * 3600}{secure_flag}"
-                    )
-                    dev_cookie = (
-                        f"{DEVICE_TOKEN_COOKIE}={raw_dev_tok}; Path=/; HttpOnly; SameSite=Lax; "
-                        f"Max-Age=315360000{secure_flag}"
-                    )
-                    clear_state = f"{OAUTH_STATE_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{secure_flag}"
-                    self._redirect("/", extra_headers=[("Set-Cookie", sess_cookie), ("Set-Cookie", dev_cookie), ("Set-Cookie", clear_state)])
-                except Exception:
-                    self._redirect("/?auth_error=github_auth_failed")
+            if path in ("/api/admin/auth/github/start", "/api/admin/auth/github/callback"):
+                self._send_json(410, {"ok": False, "error": "github_login_removed", "message": "GitHub login has been removed from V29 normal app usage. Use Access-Code authentication."})
                 return
 
             if path == "/api/admin/auth/setup" and method == "POST":
-                if GITHUB_OAUTH_ENABLED or DEVICE_UNLOCK_ENABLED:
-                    self._send_json(403, {"ok": False, "error": "auth_locked", "message": "Direct setup is disabled."})
+                if self._is_access_gate_active():
+                    self._send_json(403, {"ok": False, "error": "auth_locked", "message": "Direct setup is disabled. Use Access-Code unlock."})
                     return
                 if ctx.db.has_admin():
                     self._send_json(403, {"ok": False, "error": "already_initialized", "message": "Admin account already exists. Please log in."})
@@ -1746,6 +1917,25 @@ def make_handler(ctx: GatewayContext):
                 )
                 return
 
+            m_regen = re.match(r"^/api/admin/keys/([^/]+)/regenerate$", path)
+            if m_regen and method == "POST":
+                full_key, key_hash, key_prefix, last4 = generate_api_key()
+                rec = ctx.db.regenerate_api_key(m_regen.group(1), new_prefix=key_prefix, new_last4=last4, new_hash=key_hash)
+                if not rec:
+                    self._send_json(404, {"ok": False, "error": "not_found", "message": "API key not found."})
+                    return
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "key": rec,
+                        "plain_api_key": full_key,
+                        "warning": "Previous key is now invalid. Copy this new API key now; it will not be shown again.",
+                        "base_url": ctx.effective_base_url(self.headers),
+                    },
+                )
+                return
+
             m_revoke = re.match(r"^/api/admin/keys/([^/]+)/revoke$", path)
             if m_revoke and method == "POST":
                 ok = ctx.db.revoke_api_key(m_revoke.group(1))
@@ -1908,27 +2098,59 @@ def make_handler(ctx: GatewayContext):
                     self._send_json(200 if ok else 404, {"ok": ok})
                     return
 
-            # Direct File / PDF / Image Attachment Send from Admin Console
+            # Direct File / PDF / Image Attachment Send from Admin Console (JSON base64 or multipart/form-data)
             if path == "/api/admin/documents/send" and method == "POST":
-                data, err = self._read_json()
-                if err or data is None:
-                    self._send_json(400, {"ok": False, "error": "invalid_json", "message": err})
-                    return
+                ctype = (self.headers.get("Content-Type") or "").lower()
+                if ctype.startswith("multipart/form-data"):
+                    try:
+                        length = int(self.headers.get("Content-Length", "0") or "0")
+                    except ValueError:
+                        self._send_json(400, {"ok": False, "error": "invalid_content_length", "message": "Invalid Content-Length."})
+                        return
+                    if length <= 0 or length > MAX_BODY_BYTES:
+                        self._send_json(400, {"ok": False, "error": "invalid_payload_size", "message": "Upload empty or exceeds max limit."})
+                        return
+                    raw_body = self.rfile.read(length)
+                    self._body_consumed = True
+                    fields, files, mp_err = _parse_multipart_form_data(self.headers.get("Content-Type", ""), raw_body)
+                    if mp_err:
+                        self._send_json(400, {"ok": False, "error": "invalid_multipart", "message": mp_err})
+                        return
+                    up = files.get("file") or (next(iter(files.values())) if files else None)
+                    if not up:
+                        self._send_json(400, {"ok": False, "error": "missing_file", "message": "Multipart upload must include a 'file' field."})
+                        return
+                    data = {
+                        "to": fields.get("to", ""),
+                        "caption": fields.get("caption") or fields.get("message") or "",
+                        "filename": fields.get("filename") or up["filename"],
+                        "mime_type": fields.get("mime_type") or up["content_type"],
+                        "app_id": fields.get("app_id", ""),
+                        "reference_id": fields.get("reference_id", ""),
+                        "idempotency_key": fields.get("idempotency_key", ""),
+                    }
+                    file_bytes = up["data"]
+                    declared_mime = str(data.get("mime_type", "")).strip() or None
+                else:
+                    data, err = self._read_json()
+                    if err or data is None:
+                        self._send_json(400, {"ok": False, "error": "invalid_json", "message": err})
+                        return
+                    raw_b64 = str(data.get("file_base64", ""))
+                    if not raw_b64.strip():
+                        self._send_json(400, {"ok": False, "error": "missing_file", "message": "Select a file to attach.", "status": "failed"})
+                        return
+                    file_bytes, b64_mime, b64_err = decode_base64_payload(raw_b64)
+                    if b64_err or file_bytes is None:
+                        self._send_json(400, {"ok": False, "error": "invalid_base64", "message": b64_err or "Invalid file payload.", "status": "failed"})
+                        return
+                    declared_mime = str(data.get("mime_type", "")).strip() or b64_mime
                 to_digits, phone_err = normalize_phone(str(data.get("to", "")))
                 if phone_err or not to_digits:
                     self._send_json(400, {"ok": False, "error": "invalid_phone", "message": phone_err})
                     return
                 caption = str(data.get("caption") or data.get("message") or "").strip()
                 filename = str(data.get("filename", "")).strip() or "attachment.pdf"
-                raw_b64 = str(data.get("file_base64", ""))
-                if not raw_b64.strip():
-                    self._send_json(400, {"ok": False, "error": "missing_file", "message": "Select a file to attach.", "status": "failed"})
-                    return
-                file_bytes, b64_mime, b64_err = decode_base64_payload(raw_b64)
-                if b64_err or file_bytes is None:
-                    self._send_json(400, {"ok": False, "error": "invalid_base64", "message": b64_err or "Invalid file payload.", "status": "failed"})
-                    return
-                declared_mime = str(data.get("mime_type", "")).strip() or b64_mime
                 app_id = str(data.get("app_id", "")).strip() or None
                 http_status, payload, _ = self._execute_attachment_send(
                     to_digits=to_digits,
@@ -2065,6 +2287,22 @@ def make_handler(ctx: GatewayContext):
                         idempotency_key=idem_key,
                         sent_at=send_res.get("sent_at"),
                     )
+                    ctx.db.upsert_inbox_message(
+                        wa_message_id=rec["id"],
+                        direction="out",
+                        contact_name="",
+                        phone=f"+{to_digits}",
+                        body=message,
+                        status="sent",
+                        event_ts=rec.get("sent_at"),
+                    )
+                    ctx.dispatch_webhook_event("message.status", {
+                        "message_id": rec["id"],
+                        "to": rec["recipient"],
+                        "status": "sent",
+                        "kind": "text",
+                        "reference_id": ref_id,
+                    })
                     self._send_json(200, {"ok": True, "status": "sent", "message": rec})
                 elif send_res.get("status") == "sent_unconfirmed":
                     err_msg = send_res.get("error", "Message submitted but outgoing bubble not confirmed.")
@@ -2078,6 +2316,22 @@ def make_handler(ctx: GatewayContext):
                         idempotency_key=idem_key,
                         error_message=err_msg,
                     )
+                    ctx.db.upsert_inbox_message(
+                        wa_message_id=rec["id"],
+                        direction="out",
+                        contact_name="",
+                        phone=f"+{to_digits}",
+                        body=message,
+                        status="sent_unconfirmed",
+                        event_ts=rec.get("created_at"),
+                    )
+                    ctx.dispatch_webhook_event("message.status", {
+                        "message_id": rec["id"],
+                        "to": rec["recipient"],
+                        "status": "sent_unconfirmed",
+                        "kind": "text",
+                        "reference_id": ref_id,
+                    })
                     self._send_json(202, {"ok": False, "uncertain": True, "error": "sent_unconfirmed", "status": "sent_unconfirmed", "message": err_msg, "record": rec})
                 else:
                     err_code = send_res.get("error_code", "send_failed")
@@ -2091,6 +2345,13 @@ def make_handler(ctx: GatewayContext):
                         reference_id=ref_id,
                         error_message=err_msg,
                     )
+                    ctx.dispatch_webhook_event("message.status", {
+                        "message_id": rec["id"],
+                        "to": rec["recipient"],
+                        "status": "failed",
+                        "error_code": err_code,
+                        "kind": "text",
+                    })
                     http_status = 503 if err_code in ("whatsapp_not_connected", "browser_closed") else 502
                     self._send_json(http_status, {"ok": False, "error": err_code, "message": err_msg, "record": rec})
                 return
@@ -2128,11 +2389,15 @@ def make_handler(ctx: GatewayContext):
 
             # Settings
             if path == "/api/admin/settings" and method == "GET":
+                raw_settings = ctx.db.get_settings()
+                safe_settings = {k: v for k, v in raw_settings.items() if k != "webhook_inbound_secret"}
                 self._send_json(
                     200,
                     {
                         "ok": True,
-                        "settings": ctx.db.get_settings(),
+                        "settings": safe_settings,
+                        "webhook_inbound_secret_set": bool(WEBHOOK_DEFAULT_SECRET or raw_settings.get("webhook_inbound_secret")),
+                        "env_unlock_configured": bool(UNLOCK_CODE_HASH),
                         "effective_base_url": ctx.effective_base_url(self.headers),
                     },
                 )
@@ -2154,18 +2419,267 @@ def make_handler(ctx: GatewayContext):
                     "wa_browser_channel",
                     "wa_headless",
                     "wa_send_timeout_seconds",
+                    "webhook_inbound_secret",
                 }
                 clean = {k: str(v).strip() for k, v in data.items() if k in allowed_keys}
+                if "webhook_inbound_secret" in clean and not clean["webhook_inbound_secret"]:
+                    clean.pop("webhook_inbound_secret", None)
                 updated = ctx.db.set_settings(clean)
+                safe_updated = {k: v for k, v in updated.items() if k != "webhook_inbound_secret"}
                 self._send_json(
                     200,
                     {
                         "ok": True,
-                        "settings": updated,
+                        "settings": safe_updated,
+                        "webhook_inbound_secret_set": bool(WEBHOOK_DEFAULT_SECRET or updated.get("webhook_inbound_secret")),
                         "effective_base_url": ctx.effective_base_url(self.headers),
                     },
                 )
                 return
+
+            # V29: Access Codes Management
+            if path == "/api/admin/access-codes" and method == "GET":
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "env_unlock_configured": bool(UNLOCK_CODE_HASH),
+                        "access_codes": ctx.db.list_access_codes(),
+                    },
+                )
+                return
+
+            if path == "/api/admin/access-codes" and method == "POST":
+                data, err = self._read_json()
+                if err or data is None:
+                    self._send_json(400, {"ok": False, "error": "invalid_json", "message": err})
+                    return
+                label = str(data.get("label", "Access Code")).strip()[:80] or "Access Code"
+                custom_code = str(data.get("code", "")).strip()
+                if custom_code:
+                    if len(custom_code) < 6:
+                        self._send_json(400, {"ok": False, "error": "weak_code", "message": "Access code must be at least 6 characters."})
+                        return
+                    plain_code = custom_code
+                else:
+                    import secrets as _secrets
+                    plain_code = _secrets.token_urlsafe(9)
+                expires_at = None
+                if data.get("expires_in_days") not in (None, "", 0, "0"):
+                    try:
+                        days = max(1, min(3650, int(data["expires_in_days"])))
+                        from datetime import timedelta as _td
+                        expires_at = (datetime.now(timezone.utc) + _td(days=days)).replace(microsecond=0).isoformat()
+                    except (TypeError, ValueError):
+                        self._send_json(400, {"ok": False, "error": "invalid_expiry", "message": "expires_in_days must be a valid integer."})
+                        return
+                code_hash, code_salt = hash_otp(plain_code)
+                rec = ctx.db.create_access_code(label=label, code_hash=code_hash, code_salt=code_salt, expires_at=expires_at)
+                self._send_json(
+                    201,
+                    {
+                        "ok": True,
+                        "access_code": rec,
+                        "plain_code": plain_code,
+                        "warning": "Save this access code now. It is stored hashed and will not be shown again.",
+                    },
+                )
+                return
+
+            m_ac_rev = re.match(r"^/api/admin/access-codes/([^/]+)/revoke$", path)
+            if m_ac_rev and method == "POST":
+                ok = ctx.db.revoke_access_code(m_ac_rev.group(1))
+                self._send_json(200 if ok else 404, {"ok": ok, "message": "Access code revoked." if ok else "Access code not found or already revoked."})
+                return
+
+            m_ac = re.match(r"^/api/admin/access-codes/([^/]+)$", path)
+            if m_ac and method == "DELETE":
+                ok = ctx.db.delete_access_code(m_ac.group(1))
+                self._send_json(200 if ok else 404, {"ok": ok, "message": "Access code deleted." if ok else "Access code not found."})
+                return
+
+            # V29: Server-side API Connection Tester (never logs raw API key)
+            if path == "/api/admin/api-test" and method == "POST":
+                data, err = self._read_json()
+                if err or data is None:
+                    self._send_json(400, {"ok": False, "error": "invalid_json", "message": err})
+                    return
+                raw_key = str(data.get("api_key", "")).strip()
+                base_url = str(data.get("base_url") or ctx.effective_base_url(self.headers)).strip().rstrip("/")
+                if not base_url.startswith(("http://", "https://")):
+                    self._send_json(400, {"ok": False, "error": "invalid_base_url", "message": "Base URL must start with http:// or https://."})
+                    return
+                if not raw_key:
+                    self._send_json(400, {"ok": False, "error": "missing_api_key", "message": "Provide an API key to test."})
+                    return
+                target = base_url if base_url.endswith("/api/v1") else f"{base_url}/api/v1"
+                # If testing local server directly, validate via DB to avoid hairpin deadlock or timeout
+                parsed_target = urllib.parse.urlparse(target)
+                local_host = (self.headers.get("Host") or "").strip().lower()
+                if parsed_target.netloc.lower() == local_host or parsed_target.hostname in ("127.0.0.1", "localhost"):
+                    rec = ctx.db.lookup_api_key_by_hash(hash_token(raw_key))
+                    if not rec:
+                        self._send_json(401, {"ok": False, "status_code": 401, "error": "invalid_api_key", "message": "API key was not recognized."})
+                        return
+                    if not rec["is_active"]:
+                        self._send_json(403, {"ok": False, "status_code": 403, "error": "api_key_revoked", "message": "API key is revoked/closed."})
+                        return
+                    if not rec["app_is_active"]:
+                        self._send_json(403, {"ok": False, "status_code": 403, "error": "application_disabled", "message": "Parent application is disabled."})
+                        return
+                    wa_s = ctx.wa.get_status(include_qr=False)
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "status_code": 200,
+                            "base_url": target,
+                            "latency_ms": 1,
+                            "application": rec["app_name"],
+                            "key_prefix": rec["key_prefix"],
+                            "key_last4": rec["key_last4"],
+                            "whatsapp_status": wa_s["connection_status"],
+                            "message": "API key and Base URL verified against this gateway.",
+                        },
+                    )
+                    return
+                t0 = time.monotonic()
+                try:
+                    req = urllib.request.Request(
+                        f"{target}/account/status",
+                        headers={"Authorization": f"Bearer {raw_key}", "User-Agent": f"NDWhatsAppGateway/{APP_VERSION}"},
+                        method="GET",
+                    )
+                    with urllib.request.urlopen(req, timeout=8) as resp:
+                        body_txt = resp.read().decode("utf-8", errors="ignore")
+                        latency_ms = int((time.monotonic() - t0) * 1000)
+                        try:
+                            parsed_resp = json.loads(body_txt)
+                        except Exception:
+                            parsed_resp = {}
+                        self._send_json(
+                            200,
+                            {
+                                "ok": True,
+                                "status_code": int(resp.status),
+                                "base_url": target,
+                                "latency_ms": latency_ms,
+                                "whatsapp_status": parsed_resp.get("connection_status", "unknown"),
+                                "message": f"Remote API responded HTTP {resp.status} in {latency_ms} ms.",
+                            },
+                        )
+                except urllib.error.HTTPError as he:
+                    latency_ms = int((time.monotonic() - t0) * 1000)
+                    self._send_json(
+                        200,
+                        {
+                            "ok": False,
+                            "status_code": int(he.code),
+                            "base_url": target,
+                            "latency_ms": latency_ms,
+                            "error": "remote_http_error",
+                            "message": redact_secrets(f"Remote API returned HTTP {he.code}: {he.reason}"),
+                        },
+                    )
+                except Exception as exc:
+                    self._send_json(
+                        502,
+                        {
+                            "ok": False,
+                            "status_code": 0,
+                            "base_url": target,
+                            "error": "connection_failed",
+                            "message": redact_secrets(f"Could not reach API Base URL: {exc}"),
+                        },
+                    )
+                return
+
+            # V29: Real Inbox & Conversations
+            if path == "/api/admin/inbox/conversations" and method == "GET":
+                search = (query.get("search") or [""])[0].strip()
+                limit = int((query.get("limit") or ["100"])[0])
+                self._send_json(200, {"ok": True, "conversations": ctx.db.list_inbox_conversations(search=search, limit=limit)})
+                return
+
+            if path == "/api/admin/inbox/messages" and method == "GET":
+                phone = (query.get("phone") or [""])[0].strip()
+                direction = (query.get("direction") or [""])[0].strip()
+                search = (query.get("search") or [""])[0].strip()
+                limit = int((query.get("limit") or ["150"])[0])
+                self._send_json(200, {"ok": True, "messages": ctx.db.list_inbox_messages(phone=phone, direction=direction, search=search, limit=limit)})
+                return
+
+            # V29: Webhooks & Events
+            if path == "/api/admin/webhooks/events" and method == "GET":
+                limit = int((query.get("limit") or ["100"])[0])
+                direction = (query.get("direction") or [""])[0].strip()
+                self._send_json(200, {"ok": True, "events": ctx.db.list_webhook_events(limit=limit, direction=direction)})
+                return
+
+            if path == "/api/admin/webhooks" and method == "GET":
+                self._send_json(200, {"ok": True, "webhooks": ctx.db.list_webhooks(include_secret=False)})
+                return
+
+            if path == "/api/admin/webhooks" and method == "POST":
+                data, err = self._read_json()
+                if err or data is None:
+                    self._send_json(400, {"ok": False, "error": "invalid_json", "message": err})
+                    return
+                name = str(data.get("name", "")).strip() or "Webhook"
+                url = str(data.get("url", "")).strip()
+                if not url.startswith(("http://", "https://")):
+                    self._send_json(400, {"ok": False, "error": "invalid_url", "message": "Webhook URL must start with http:// or https://."})
+                    return
+                events = data.get("events")
+                if not isinstance(events, list) or not events:
+                    events = ["message.incoming", "message.status", "connection.status"]
+                secret = str(data.get("secret", "")).strip() or generate_webhook_secret()
+                rec = ctx.db.create_webhook(name=name, url=url, events=[str(e).strip() for e in events if str(e).strip()], secret=secret)
+                self._send_json(
+                    201,
+                    {
+                        "ok": True,
+                        "webhook": rec,
+                        "signing_secret": secret,
+                        "warning": "Save this HMAC-SHA256 signing secret now. Use it to verify X-ND-Signature-256.",
+                    },
+                )
+                return
+
+            m_wh_test = re.match(r"^/api/admin/webhooks/([^/]+)/test$", path)
+            if m_wh_test and method == "POST":
+                wh = ctx.db.get_webhook(m_wh_test.group(1), include_secret=True)
+                if not wh:
+                    self._send_json(404, {"ok": False, "error": "not_found", "message": "Webhook not found."})
+                    return
+                eid = ctx.dispatch_webhook_event(
+                    "automation.event",
+                    {"type": "webhook_test", "webhook_id": wh["id"], "message": "Test event from ND WhatsApp Gateway V29"},
+                )
+                self._send_json(200, {"ok": True, "event_id": eid, "message": "Test webhook event dispatched asynchronously."})
+                return
+
+            m_wh = re.match(r"^/api/admin/webhooks/([^/]+)$", path)
+            if m_wh:
+                wh_id = m_wh.group(1)
+                if method == "PUT":
+                    data, err = self._read_json()
+                    if err or data is None:
+                        self._send_json(400, {"ok": False, "error": "invalid_json", "message": err})
+                        return
+                    if "url" in data and not str(data["url"]).strip().startswith(("http://", "https://")):
+                        self._send_json(400, {"ok": False, "error": "invalid_url", "message": "Webhook URL must start with http:// or https://."})
+                        return
+                    updated = ctx.db.update_webhook(wh_id, data)
+                    if not updated:
+                        self._send_json(404, {"ok": False, "error": "not_found", "message": "Webhook not found."})
+                        return
+                    self._send_json(200, {"ok": True, "webhook": updated})
+                    return
+                if method == "DELETE":
+                    ok = ctx.db.delete_webhook(wh_id)
+                    self._send_json(200 if ok else 404, {"ok": ok})
+                    return
 
             if path == "/api/admin/backup" and method == "GET":
                 data = ctx.db.export_backup_bytes()

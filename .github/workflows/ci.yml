@@ -25,17 +25,20 @@ jobs:
 
       - name: Check Python syntax
         run: |
-          python -m py_compile app.py config.py database.py device_auth.py doc_utils.py file_validation.py security.py server.py whatsapp_service.py build_exe_v28.py
+          python -m py_compile app.py config.py database.py device_auth.py doc_utils.py file_validation.py security.py server.py whatsapp_service.py
 
-      - name: Check required files and version consistency
+      - name: Check required files, version consistency, and no GitHub login UI
         run: |
           python -c "
           import pathlib, config
           ver = pathlib.Path('VERSION').read_text().strip()
-          assert ver == config.APP_VERSION, f'Mismatch: VERSION={ver} vs config.APP_VERSION={config.APP_VERSION}'
+          assert ver == config.APP_VERSION == '2.9.0', f'Mismatch: VERSION={ver} vs config.APP_VERSION={config.APP_VERSION}'
           for p in ['static/index.html', 'static/styles.css', 'static/app.js', 'requirements.txt', '.gitignore', '.env.example']:
               assert pathlib.Path(p).is_file(), f'Missing {p}'
-          print(f'OK: Version {ver} and all required files present.')
+          html = pathlib.Path('static/index.html').read_text(encoding='utf-8')
+          assert 'github-login-btn' not in html, 'GitHub login button must stay removed in V29'
+          assert 'access-setup-form' in html and 'unlock-form' in html, 'Access-code forms missing'
+          print(f'OK: V29 ({ver}) and all required files verified.')
           "
 
       - name: Run automated test suite
