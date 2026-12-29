@@ -72,11 +72,29 @@ def _unlock_startup_vault() -> EncryptedVault | None:
     if OPERATING_MODE == "cloud":
         hosted_parent = os.environ.get("ND_DATA_DIR", "").strip()
         hosted_phrase = HOSTED_VAULT_PASSPHRASE
-        if not hosted_parent or not hosted_phrase:
-            print("[ERROR] Cloud mode requires ND_DATA_DIR and ND_VAULT_PASSPHRASE environment variables.")
+        missing = []
+        if not hosted_parent:
+            missing.append("ND_DATA_DIR")
+        if not hosted_phrase:
+            missing.append("ND_VAULT_PASSPHRASE")
+        if missing:
+            print(f"[ERROR] Cloud mode is missing required environment variable(s): {', '.join(missing)}.")
+            if "ND_VAULT_PASSPHRASE" in missing:
+                print("[ERROR] Set ND_VAULT_PASSPHRASE in Render Dashboard -> Service -> Environment (use a strong hosted-only secret; do NOT reuse your local phrase).")
+            if "ND_DATA_DIR" in missing:
+                print("[ERROR] Set ND_DATA_DIR (e.g. /data) in Render Dashboard -> Service -> Environment.")
             return None
         try:
-            return EncryptedVault.open_or_init(hosted_parent, hosted_phrase, allow_init=True)
+            vault = EncryptedVault.open_or_init(hosted_parent, hosted_phrase, allow_init=True)
+            hosted_path = Path(hosted_parent)
+            if (hosted_path / "nd_gateway.db").is_file() or ((hosted_path / "wa_session").is_dir() and any((hosted_path / "wa_session").iterdir())):
+                try:
+                    mig = vault.migrate_legacy_v29(hosted_path, remove_legacy_after_verify=True)
+                    if mig.get("migrated"):
+                        print(f"[INFO] Migrated legacy cloud V29 data into encrypted vault (db={mig['db_migrated']}, session_files={mig['session_files']}).")
+                except Exception as exc:
+                    print(f"[WARNING] Legacy cloud V29 migration skipped safely: {exc}")
+            return vault
         except VaultError as exc:
             print(f"[ERROR] Cloud vault unlock failed: {exc}")
             return None

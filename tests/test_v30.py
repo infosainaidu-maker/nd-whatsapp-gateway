@@ -299,6 +299,20 @@ class TestV30EncryptedVaultAndMigration(unittest.TestCase):
         self.assertGreaterEqual(cleaned, 1)
         self.assertFalse(stale.exists())
 
+    def test_cloud_mode_fails_closed_without_passphrase(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+        buf = io.StringIO()
+        with patch.object(app_entry, "OPERATING_MODE", "cloud"), \
+             patch.object(app_entry, "HOSTED_VAULT_PASSPHRASE", ""), \
+             patch.dict(os.environ, {"ND_DATA_DIR": str(self.parent)}, clear=False), \
+             redirect_stdout(buf):
+            res = app_entry._unlock_startup_vault()
+        self.assertIsNone(res)
+        out = buf.getvalue()
+        self.assertIn("ND_VAULT_PASSPHRASE", out)
+        self.assertNotIn("ND_DATA_DIR.", out)
+
 
 class TestV30ServerAndAPI(unittest.TestCase):
     def setUp(self) -> None:

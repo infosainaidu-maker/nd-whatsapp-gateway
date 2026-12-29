@@ -14,6 +14,8 @@ services:
         value: "8787"
       - key: ND_DATA_DIR
         value: /data
+      - key: ND_VAULT_PASSPHRASE
+        sync: false
       - key: ND_OPEN_BROWSER
         value: "false"
       - key: ND_NO_BROWSER
