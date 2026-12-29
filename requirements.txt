@@ -1,6 +1,7 @@
 # ND WhatsApp Gateway - Python Dependencies
-# Core HTTP server, SQLite WAL, crypto hashing, and REST API use Python 3.12 stdlib.
+# Core HTTP server, SQLite WAL, scrypt KDF, and REST API use Python 3.12 stdlib.
 playwright==1.48.0
 python-dotenv>=1.0.0
 openpyxl>=3.1.0
 Pillow>=10.0.0
+cryptography>=42.0.0

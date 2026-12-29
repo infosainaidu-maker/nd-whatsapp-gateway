@@ -4,14 +4,14 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#0A1628" />
-  <title>ND WhatsApp Gateway V29 | Naidu Digital</title>
+  <title>ND WhatsApp Gateway V30 | Naidu Digital</title>
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
-  <!-- Auth / First-Run Setup Gate -->
+  <!-- Vault Locked Gate (no web phrase-creation, no bypass, no remember-me) -->
   <div id="auth-screen" class="auth-screen hidden">
     <div class="auth-card">
-      <div id="auth-brand-block" class="hidden">
+      <div id="auth-brand-block">
         <div class="auth-brand">
           <div class="brand-crest">ND</div>
           <div>
@@ -20,38 +20,11 @@
           </div>
         </div>
       </div>
-      <p id="auth-subtitle" class="muted" style="margin-bottom:20px;"></p>
-
-      <form id="unlock-form" class="stack-md hidden" autocomplete="off">
-        <div class="field">
-          <label for="unlock-code">Access Code</label>
-          <input id="unlock-code" type="password" required placeholder="Enter your access code" autocomplete="off" />
-        </div>
-        <div id="unlock-error" class="alert alert-danger hidden"></div>
-        <button id="unlock-submit" type="submit" class="btn btn-navy btn-block">Unlock Gateway</button>
-      </form>
-
-      <form id="access-setup-form" class="stack-md hidden" autocomplete="off">
-        <div class="alert alert-info small" style="margin:0;">
-          First-run setup: create a local owner access code (minimum 6 characters). It is stored hashed and never sent to GitHub.
-        </div>
-        <div class="field">
-          <label for="setup-code-label">Label</label>
-          <input id="setup-code-label" type="text" value="Owner Access Code" placeholder="e.g. Owner Access Code" />
-        </div>
-        <div class="field">
-          <label for="setup-code">New Access Code</label>
-          <input id="setup-code" type="password" required minlength="6" placeholder="Minimum 6 characters" autocomplete="new-password" />
-        </div>
-        <div class="field">
-          <label for="setup-code-confirm">Confirm Access Code</label>
-          <input id="setup-code-confirm" type="password" required minlength="6" placeholder="Re-enter access code" autocomplete="new-password" />
-        </div>
-        <div id="access-setup-error" class="alert alert-danger hidden"></div>
-        <button id="access-setup-submit" type="submit" class="btn btn-gold btn-block">Create Access Code &amp; Enter</button>
-      </form>
-
+      <p id="auth-subtitle" class="muted" style="margin-bottom:20px;">
+        Vault is locked. Start the application and unlock with your private phrase in the native startup dialog.
+      </p>
       <div id="auth-error" class="alert alert-danger hidden"></div>
+      <button id="vault-retry-btn" type="button" class="btn btn-navy btn-block">Check Status</button>
     </div>
   </div>
 
@@ -128,8 +101,7 @@
           </div>
         </div>
         <div class="stack-sm" style="gap:6px;">
-          <button id="logout-btn" class="btn btn-outline-light btn-sm btn-block">Sign Out</button>
-          <button id="lock-device-btn" class="btn btn-outline-light btn-sm btn-block" title="Revoke this trusted device and require Access Code next time">Lock / Reauthorize</button>
+          <button id="lock-vault-btn" class="btn btn-outline-light btn-sm btn-block" title="Encrypt vault, wipe key from memory, and exit">Lock &amp; Exit Vault</button>
         </div>
       </div>
     </aside>

@@ -31,6 +31,10 @@ training_logs/
 *.db-wal
 .device_auth.dat
 .device_seal.key
+*.enc
+vault_meta.json
+ui_prefs.json
+ND WhatsApp Gateway/
 last_doc_error*.png
 
 # Local Binaries / Executables

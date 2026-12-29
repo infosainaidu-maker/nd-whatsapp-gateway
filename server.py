@@ -24,24 +24,19 @@ from pathlib import Path
 from typing import Any
 
 from config import (
-    ADMIN_SESSION_TTL_HOURS,
     ALLOW_CORS_ORIGINS,
     APP_NAME,
     APP_VERSION,
     BRAND_NAME,
-    DEVICE_UNLOCK_ENABLED,
-    IS_FROZEN_EXE,
     MAX_BODY_BYTES,
     OPERATING_MODE,
     PUBLIC_BASE_URL,
-    RUNTIME_DIR,
     STATIC_DIR,
-    UNLOCK_CODE_HASH,
+    VAULT_FOLDER_NAME,
     WEBHOOK_DEFAULT_SECRET,
     WEBHOOK_TIMEOUT_SECONDS,
 )
 from database import Database, utc_now_iso
-from device_auth import clear_local_device_token, load_local_device_token, save_local_device_token
 from doc_utils import generate_bulk_template_xlsx, generate_invoice_pdf, parse_bulk_file
 from file_validation import decode_base64_payload, validate_attachment
 from security import (
@@ -52,20 +47,17 @@ from security import (
     generate_session_token,
     generate_webhook_secret,
     hash_otp,
-    hash_password,
     hash_token,
     normalize_phone,
     redact_secrets,
     sign_webhook_payload,
     verify_otp_hash,
-    verify_password,
     verify_webhook_signature,
 )
 from whatsapp_service import WhatsAppWebService
 
+# V30: Ephemeral in-memory session cookie only (no Max-Age, no trusted-device cookies).
 SESSION_COOKIE_NAME = "nd_wa_session"
-DEVICE_UNLOCK_COOKIE = "nd_device_unlocked"
-DEVICE_TOKEN_COOKIE = "nd_device_token"
 
 mimetypes.add_type("text/javascript", ".js")
 mimetypes.add_type("text/css", ".css")
@@ -75,12 +67,61 @@ mimetypes.add_type("image/svg+xml", ".svg")
 class GatewayContext:
     """Shared application services passed to request handlers."""
 
-    def __init__(self, db: Database, wa: WhatsAppWebService) -> None:
+    def __init__(
+        self,
+        db: Database,
+        wa: WhatsAppWebService,
+        vault: Any = None,
+        vault_unlocked: bool = False,
+        on_lock: Any = None,
+    ) -> None:
         self.db = db
         self.wa = wa
+        self.vault = vault
+        self.vault_unlocked = bool(vault_unlocked)
+        self.on_lock = on_lock
+        self._sess_lock = threading.Lock()
+        # Ephemeral in-memory sessions only — invalidated completely when process exits or locks.
+        self._sessions: dict[str, dict[str, Any]] = {}
         self.limiter = SlidingWindowRateLimiter()
         self.started_at = time.monotonic()
         self.started_at_iso = utc_now_iso()
+
+    def create_memory_session(self, user_agent: str = "", ip: str = "") -> str:
+        raw_tok, tok_hash = generate_session_token()
+        with self._sess_lock:
+            self._sessions[tok_hash] = {
+                "username": "owner",
+                "full_name": "Vault Owner",
+                "created_at": utc_now_iso(),
+                "ip": ip,
+                "user_agent": (user_agent or "")[:160],
+            }
+        return raw_tok
+
+    def get_memory_session(self, raw_token: str | None) -> dict[str, Any] | None:
+        if not raw_token or not self.vault_unlocked:
+            return None
+        tok_hash = hash_token(raw_token)
+        with self._sess_lock:
+            return self._sessions.get(tok_hash)
+
+    def clear_all_memory_sessions(self) -> None:
+        with self._sess_lock:
+            self._sessions.clear()
+
+    def get_vault_public_status(self) -> dict[str, Any]:
+        if self.vault is not None and hasattr(self.vault, "get_public_status"):
+            return self.vault.get_public_status()
+        return {
+            "vault_unlocked": self.vault_unlocked,
+            "vault_folder_name": VAULT_FOLDER_NAME,
+            "cipher": "AES-256-GCM",
+            "kdf": "scrypt",
+            "last_saved_at": None,
+            "encrypted_files": [],
+            "migrated_from_v29": False,
+        }
 
     def effective_base_url(self, headers: Any) -> str:
         configured = (self.db.get_setting("gateway_base_url", "") or PUBLIC_BASE_URL).strip().rstrip("/")
@@ -375,58 +416,6 @@ def make_handler(ctx: GatewayContext):
                     self.send_header(k, v)
             self.end_headers()
 
-        def _is_access_gate_active(self) -> bool:
-            """Return True whenever an env unlock hash OR DB access code exists (or on first run)."""
-            return bool(DEVICE_UNLOCK_ENABLED or ctx.db.has_any_access_code(active_only=False))
-
-        def _is_device_unlocked(self) -> bool:
-            dev_cookie = (self._cookie_value(DEVICE_TOKEN_COOKIE) or "").strip()
-            if dev_cookie and ctx.db.get_trusted_device(hash_token(dev_cookie)):
-                return True
-            if UNLOCK_CODE_HASH:
-                cookie_val = (self._cookie_value(DEVICE_UNLOCK_COOKIE) or "").strip()
-                if cookie_val:
-                    expected = hmac.new(UNLOCK_CODE_HASH.encode("utf-8"), b"nd-device-unlock-v1", "sha256").hexdigest()
-                    if hmac.compare_digest(cookie_val, expected):
-                        return True
-            local_dev = load_local_device_token(RUNTIME_DIR)
-            if local_dev and local_dev.get("device_token"):
-                rec = ctx.db.get_trusted_device(hash_token(str(local_dev["device_token"])))
-                if rec:
-                    ctx.db.touch_trusted_device(rec["id"])
-                    return True
-            return False
-
-        def _verify_access_code_candidate(self, candidate: str) -> tuple[bool, str | None]:
-            """Validate candidate access code against env hash and DB access_codes table.
-
-            Returns (valid, error_message). Rejects invalid, expired, and revoked codes.
-            """
-            code = (candidate or "").strip()
-            if not code:
-                return False, "Access code is required."
-            if UNLOCK_CODE_HASH:
-                if hmac.compare_digest(hash_token(code), UNLOCK_CODE_HASH):
-                    return True, None
-            now_iso = utc_now_iso()
-            saw_expired = False
-            saw_revoked = False
-            for rec in ctx.db.get_active_access_codes_for_verify():
-                if verify_otp_hash(code, rec["code_salt"], rec["code_hash"]):
-                    if not rec["is_active"] or rec.get("revoked_at"):
-                        saw_revoked = True
-                        continue
-                    if rec.get("expires_at") and rec["expires_at"] <= now_iso:
-                        saw_expired = True
-                        continue
-                    ctx.db.touch_access_code(rec["id"])
-                    return True, None
-            if saw_revoked:
-                return False, "This access code has been revoked."
-            if saw_expired:
-                return False, "This access code has expired."
-            return False, "Invalid access code. Access denied."
-
         def _extract_idempotency_key(self, data: dict[str, Any] | None = None) -> str | None:
             hdr = (self.headers.get("Idempotency-Key") or "").strip()
             if hdr:
@@ -522,7 +511,6 @@ def make_handler(ctx: GatewayContext):
                     media_kind=validated.media_kind,
                 )
             finally:
-                # Keep temp file alive long enough for Chromium to finish reading on success
                 delay = 15.0 if (send_res.get("ok") or send_res.get("status") == "sent_unconfirmed") else 3.0
                 _cleanup_temp_dir_later(tmp_dir, delay_seconds=delay)
             print(
@@ -667,15 +655,15 @@ def make_handler(ctx: GatewayContext):
             return self._cookie_value(SESSION_COOKIE_NAME)
 
         def _require_admin(self) -> dict[str, Any] | None:
+            if not ctx.vault_unlocked:
+                self._send_json(423, {"ok": False, "error": "vault_locked", "message": "Vault is locked. Restart the application and unlock with your private phrase."})
+                return None
             token = self._extract_session_token()
-            if not token:
-                self._send_json(401, {"ok": False, "error": "unauthorized", "message": "Admin authentication required."})
+            session = ctx.get_memory_session(token)
+            if not session:
+                self._send_json(401, {"ok": False, "error": "session_locked", "message": "Session locked or not initialized. Refresh the page to continue."})
                 return None
-            admin = ctx.db.get_session_admin(hash_token(token))
-            if not admin:
-                self._send_json(401, {"ok": False, "error": "session_expired", "message": "Admin session expired or invalid."})
-                return None
-            return admin
+            return session
 
         def _extract_api_key(self) -> str | None:
             xkey = (self.headers.get("X-API-Key") or "").strip()
@@ -1393,22 +1381,38 @@ def make_handler(ctx: GatewayContext):
         # ---------- Admin Dashboard API ----------
 
         def _handle_admin(self, method: str, path: str, query: dict[str, list[str]]) -> None:
-            # Public Auth Endpoints (V29: Access-Code + Trusted Device only; GitHub login removed)
+            # V30: Removed obsolete authentication routes (return 410 Gone — no bypass routes exist)
+            if path in (
+                "/api/admin/auth/github/start",
+                "/api/admin/auth/github/callback",
+                "/api/admin/auth/access-setup",
+                "/api/admin/auth/setup",
+                "/api/admin/auth/login",
+                "/api/admin/auth/unlock",
+                "/api/admin/auth/revoke-device",
+                "/api/admin/auth/change-password",
+                "/api/admin/auth/devices",
+                "/api/admin/access-codes",
+            ) or path.startswith("/api/admin/auth/devices/") or path.startswith("/api/admin/access-codes/"):
+                self._send_json(
+                    410,
+                    {
+                        "ok": False,
+                        "error": "auth_method_removed",
+                        "message": "Legacy authentication and trusted-device endpoints were removed in V30. Restart the app and unlock via the native vault dialog.",
+                    },
+                )
+                return
+
+            # V30: Auth state (locked until native phrase+vault unlock; ephemeral in-memory session only)
             if path == "/api/admin/auth/state" and method == "GET":
-                ctx.db.purge_expired_sessions()
-                token = self._extract_session_token()
-                admin = ctx.db.get_session_admin(hash_token(token)) if token else None
-                if admin is not None:
+                if not ctx.vault_unlocked:
                     self._send_json(
                         200,
                         {
                             "ok": True,
-                            "needs_access_code": False,
-                            "needs_access_setup": False,
-                            "needs_device_unlock": False,
-                            "device_unlocked": True,
-                            "authenticated": True,
-                            "admin": admin,
+                            "vault_locked": True,
+                            "authenticated": False,
                             "brand": BRAND_NAME,
                             "app_name": APP_NAME,
                             "version": APP_VERSION,
@@ -1418,324 +1422,67 @@ def make_handler(ctx: GatewayContext):
                     )
                     return
 
-                # Auto-restore session from valid trusted-device token (avoids repeated access-code prompts)
-                device_unlocked = self._is_device_unlocked()
-                if device_unlocked:
-                    local_dev = load_local_device_token(RUNTIME_DIR)
-                    dev_rec = (
-                        ctx.db.get_trusted_device(hash_token(str(local_dev["device_token"])))
-                        if local_dev and local_dev.get("device_token")
-                        else None
-                    )
-                    if not dev_rec:
-                        dev_cookie = (self._cookie_value(DEVICE_TOKEN_COOKIE) or "").strip()
-                        if dev_cookie:
-                            dev_rec = ctx.db.get_trusted_device(hash_token(dev_cookie))
-                    if dev_rec:
-                        target_user = dev_rec.get("github_login") or "local_owner"
-                        restored = ctx.db.get_admin_by_username(target_user) or ctx.db.get_admin_by_username("local_owner")
-                        if not restored:
-                            import secrets as _secrets
-                            restored = ctx.db.create_admin("local_owner", "Owner", hash_password(_secrets.token_urlsafe(32)))
-                        raw_tok, tok_hash = generate_session_token()
-                        ctx.db.create_session(restored["id"], tok_hash, ADMIN_SESSION_TTL_HOURS, self._client_ip(), self.headers.get("User-Agent", ""))
-                        secure_flag = "; Secure" if self._is_https() else ""
-                        sess_cookie = f"{SESSION_COOKIE_NAME}={raw_tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age={ADMIN_SESSION_TTL_HOURS * 3600}{secure_flag}"
-                        self._send_json(
-                            200,
-                            {
-                                "ok": True,
-                                "needs_access_code": False,
-                                "needs_access_setup": False,
-                                "needs_device_unlock": False,
-                                "device_unlocked": True,
-                                "authenticated": True,
-                                "device_restored": True,
-                                "admin": {
-                                    "id": restored["id"],
-                                    "username": restored["username"],
-                                    "full_name": restored["full_name"],
-                                },
-                                "brand": BRAND_NAME,
-                                "app_name": APP_NAME,
-                                "version": APP_VERSION,
-                                "mode": OPERATING_MODE,
-                                "meta_cloud_required": False,
-                            },
-                            extra_headers={"Set-Cookie": sess_cookie},
-                        )
-                        return
+                token = self._extract_session_token()
+                session = ctx.get_memory_session(token)
+                extra_headers = None
+                if not session:
+                    new_tok = ctx.create_memory_session(self.headers.get("User-Agent", ""), self._client_ip())
+                    session = ctx.get_memory_session(new_tok)
+                    secure_flag = "; Secure" if self._is_https() else ""
+                    # Session-only cookie (NO Max-Age / NO 10-year persistence)
+                    extra_headers = {"Set-Cookie": f"{SESSION_COOKIE_NAME}={new_tok}; Path=/; HttpOnly; SameSite=Lax{secure_flag}"}
 
-                # Show Access-Code screen (first-run setup if neither env hash nor DB code exists yet)
-                has_gate = self._is_access_gate_active()
                 self._send_json(
                     200,
                     {
                         "ok": True,
-                        "needs_access_code": True,
-                        "needs_access_setup": not has_gate,
-                        "needs_device_unlock": has_gate,
-                        "device_unlocked": False,
-                        "authenticated": False,
+                        "vault_locked": False,
+                        "authenticated": True,
+                        "admin": session,
+                        "vault": ctx.get_vault_public_status(),
                         "brand": BRAND_NAME,
                         "app_name": APP_NAME,
                         "version": APP_VERSION,
                         "mode": OPERATING_MODE,
                         "meta_cloud_required": False,
                     },
+                    extra_headers=extra_headers,
                 )
                 return
 
-            if path == "/api/admin/auth/access-setup" and method == "POST":
-                if self._is_access_gate_active():
-                    self._send_json(403, {"ok": False, "error": "already_configured", "message": "An access code is already configured. Enter it to unlock."})
-                    return
-                data, err = self._read_json()
-                if err or data is None:
-                    self._send_json(400, {"ok": False, "error": "invalid_json", "message": err})
-                    return
-                new_code = str(data.get("code", "")).strip()
-                label = str(data.get("label", "Owner Access Code")).strip() or "Owner Access Code"
-                if len(new_code) < 6:
-                    self._send_json(400, {"ok": False, "error": "weak_code", "message": "Access code must be at least 6 characters."})
-                    return
-                code_hash, code_salt = hash_otp(new_code)
-                ac_rec = ctx.db.create_access_code(label=label, code_hash=code_hash, code_salt=code_salt, expires_at=None)
-                import secrets as _secrets
-                local_admin = ctx.db.get_admin_by_username("local_owner")
-                if not local_admin:
-                    local_admin = ctx.db.create_admin("local_owner", "Owner", hash_password(_secrets.token_urlsafe(32)))
-                raw_dev_tok = _secrets.token_urlsafe(32)
-                ctx.db.create_trusted_device(
-                    hash_token(raw_dev_tok),
-                    device_name=self.headers.get("User-Agent", "Owner Device")[:80],
-                    github_login="local_owner",
-                )
-                save_local_device_token(raw_dev_tok, github_login="local_owner", runtime_dir=RUNTIME_DIR)
-                raw_tok, tok_hash = generate_session_token()
-                ctx.db.create_session(local_admin["id"], tok_hash, ADMIN_SESSION_TTL_HOURS, self._client_ip(), self.headers.get("User-Agent", ""))
-                secure_flag = "; Secure" if self._is_https() else ""
-                dev_cookie = f"{DEVICE_TOKEN_COOKIE}={raw_dev_tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age=315360000{secure_flag}"
-                sess_cookie = f"{SESSION_COOKIE_NAME}={raw_tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age={ADMIN_SESSION_TTL_HOURS * 3600}{secure_flag}"
-                raw = json.dumps({
-                    "ok": True,
-                    "unlocked": True,
-                    "authenticated": True,
-                    "access_code": ac_rec,
-                    "admin": {"id": local_admin["id"], "username": local_admin["username"], "full_name": local_admin["full_name"]},
-                }).encode("utf-8")
-                self.send_response(201)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Content-Length", str(len(raw)))
-                self._set_common_headers(is_api=True)
-                self.send_header("Set-Cookie", dev_cookie)
-                self.send_header("Set-Cookie", sess_cookie)
-                self.end_headers()
-                self.wfile.write(raw)
-                return
-
-            if path == "/api/admin/auth/unlock" and method == "POST":
-                data, err = self._read_json()
-                if err or data is None:
-                    self._send_json(400, {"ok": False, "error": "invalid_json", "message": "Invalid request."})
-                    return
-                candidate = str(data.get("code", "")).strip()
-                valid, v_err = self._verify_access_code_candidate(candidate)
-                if not valid:
-                    self._send_json(403, {"ok": False, "error": "invalid_code", "message": v_err or "Access denied."})
-                    return
-                secure_flag = "; Secure" if self._is_https() else ""
-                import secrets as _secrets
-                raw_dev_tok = _secrets.token_urlsafe(32)
-                ctx.db.create_trusted_device(
-                    hash_token(raw_dev_tok),
-                    device_name=self.headers.get("User-Agent", "Desktop")[:80],
-                    github_login="local_owner",
-                )
-                save_local_device_token(raw_dev_tok, github_login="local_owner", runtime_dir=RUNTIME_DIR)
-                dev_cookie = f"{DEVICE_TOKEN_COOKIE}={raw_dev_tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age=315360000{secure_flag}"
-                local_admin = ctx.db.get_admin_by_username("local_owner")
-                if not local_admin:
-                    local_admin = ctx.db.create_admin("local_owner", "Owner", hash_password(_secrets.token_urlsafe(32)))
-                else:
-                    ctx.db.update_admin_login(local_admin["id"])
-                raw_tok, tok_hash = generate_session_token()
-                ctx.db.create_session(local_admin["id"], tok_hash, ADMIN_SESSION_TTL_HOURS, self._client_ip(), self.headers.get("User-Agent", ""))
-                sess_cookie = f"{SESSION_COOKIE_NAME}={raw_tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age={ADMIN_SESSION_TTL_HOURS * 3600}{secure_flag}"
-                extra_cookies = [("Set-Cookie", dev_cookie), ("Set-Cookie", sess_cookie)]
-                if UNLOCK_CODE_HASH:
-                    device_sig = hmac.new(UNLOCK_CODE_HASH.encode("utf-8"), b"nd-device-unlock-v1", "sha256").hexdigest()
-                    extra_cookies.append(("Set-Cookie", f"{DEVICE_UNLOCK_COOKIE}={device_sig}; Path=/; HttpOnly; SameSite=Lax; Max-Age=315360000{secure_flag}"))
-                raw = json.dumps({"ok": True, "unlocked": True, "authenticated": True, "admin": {"id": local_admin["id"], "username": local_admin["username"], "full_name": local_admin["full_name"]}}).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Content-Length", str(len(raw)))
-                self._set_common_headers(is_api=True)
-                for k, v in extra_cookies:
-                    self.send_header(k, v)
-                self.end_headers()
-                self.wfile.write(raw)
-                return
-
-            if path in ("/api/admin/auth/github/start", "/api/admin/auth/github/callback"):
-                self._send_json(410, {"ok": False, "error": "github_login_removed", "message": "GitHub login has been removed from V29 normal app usage. Use Access-Code authentication."})
-                return
-
-            if path == "/api/admin/auth/setup" and method == "POST":
-                if self._is_access_gate_active():
-                    self._send_json(403, {"ok": False, "error": "auth_locked", "message": "Direct setup is disabled. Use Access-Code unlock."})
-                    return
-                if ctx.db.has_admin():
-                    self._send_json(403, {"ok": False, "error": "already_initialized", "message": "Admin account already exists. Please log in."})
-                    return
-                data, err = self._read_json()
-                if err or data is None:
-                    self._send_json(400, {"ok": False, "error": "invalid_json", "message": err})
-                    return
-                username = str(data.get("username", "")).strip()
-                full_name = str(data.get("full_name", "Administrator")).strip()
-                password = str(data.get("password", ""))
-                if len(username) < 3:
-                    self._send_json(400, {"ok": False, "error": "invalid_username", "message": "Username must be at least 3 characters."})
-                    return
-                if len(password) < 8:
-                    self._send_json(400, {"ok": False, "error": "weak_password", "message": "Password must be at least 8 characters."})
-                    return
-                admin = ctx.db.create_admin(username, full_name, hash_password(password))
-                raw_tok, tok_hash = generate_session_token()
-                ctx.db.create_session(admin["id"], tok_hash, ADMIN_SESSION_TTL_HOURS, self._client_ip(), self.headers.get("User-Agent", ""))
-                cookie = f"{SESSION_COOKIE_NAME}={raw_tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age={ADMIN_SESSION_TTL_HOURS * 3600}"
-                self._send_json(
-                    201,
-                    {"ok": True, "admin": admin, "token": raw_tok},
-                    extra_headers={"Set-Cookie": cookie},
-                )
-                return
-
-            if path == "/api/admin/auth/login" and method == "POST":
-                data, err = self._read_json()
-                if err or data is None:
-                    self._send_json(400, {"ok": False, "error": "invalid_json", "message": err})
-                    return
-                username = str(data.get("username", "")).strip()
-                password = str(data.get("password", ""))
-                admin = ctx.db.get_admin_by_username(username)
-                if not admin or not verify_password(password, admin["password_hash"]):
-                    self._send_json(401, {"ok": False, "error": "invalid_credentials", "message": "Invalid username or password."})
-                    return
-                ctx.db.update_admin_login(admin["id"])
-                raw_tok, tok_hash = generate_session_token()
-                ctx.db.create_session(admin["id"], tok_hash, ADMIN_SESSION_TTL_HOURS, self._client_ip(), self.headers.get("User-Agent", ""))
-                safe_admin = {
-                    "id": admin["id"],
-                    "username": admin["username"],
-                    "full_name": admin["full_name"],
-                    "last_login_at": utc_now_iso(),
-                }
-                cookie = f"{SESSION_COOKIE_NAME}={raw_tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age={ADMIN_SESSION_TTL_HOURS * 3600}"
-                self._send_json(
-                    200,
-                    {"ok": True, "admin": safe_admin, "token": raw_tok},
-                    extra_headers={"Set-Cookie": cookie},
-                )
-                return
-
-            if path == "/api/admin/auth/logout" and method == "POST":
-                data, _ = self._read_json()
-                revoke_dev = bool(isinstance(data, dict) and data.get("revoke_device"))
-                tok = self._extract_session_token()
-                if tok:
-                    ctx.db.delete_session(hash_token(tok))
+            if path in ("/api/admin/auth/lock", "/api/admin/auth/logout") and method == "POST":
+                ctx.clear_all_memory_sessions()
+                ctx.vault_unlocked = False
                 secure_flag = "; Secure" if self._is_https() else ""
                 cookie = f"{SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{secure_flag}"
-                extra = [("Set-Cookie", cookie)]
-                if revoke_dev:
-                    dev_cookie = (self._cookie_value(DEVICE_TOKEN_COOKIE) or "").strip()
-                    if dev_cookie:
-                        ctx.db.revoke_trusted_device(hash_token(dev_cookie))
-                    local_dev = load_local_device_token(RUNTIME_DIR)
-                    if local_dev and local_dev.get("device_token"):
-                        ctx.db.revoke_trusted_device(hash_token(str(local_dev["device_token"])))
-                    clear_local_device_token(RUNTIME_DIR)
-                    extra.append(("Set-Cookie", f"{DEVICE_TOKEN_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{secure_flag}"))
-                    extra.append(("Set-Cookie", f"{DEVICE_UNLOCK_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{secure_flag}"))
-                raw = json.dumps({"ok": True, "device_revoked": revoke_dev}).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Content-Length", str(len(raw)))
-                self._set_common_headers(is_api=True)
-                for k, v in extra:
-                    self.send_header(k, v)
-                self.end_headers()
-                self.wfile.write(raw)
+                self._send_json(
+                    200,
+                    {"ok": True, "vault_locked": True, "message": "Vault locked and session cleared. Re-launch to unlock."},
+                    extra_headers={"Set-Cookie": cookie},
+                )
+                if callable(ctx.on_lock):
+                    threading.Thread(target=ctx.on_lock, daemon=True).start()
                 return
 
-            if path == "/api/admin/auth/revoke-device" and method == "POST":
-                tok = self._extract_session_token()
-                admin_caller = ctx.db.get_session_admin(hash_token(tok)) if tok else None
-                dev_cookie = (self._cookie_value(DEVICE_TOKEN_COOKIE) or "").strip()
-                caller_dev = ctx.db.get_trusted_device(hash_token(dev_cookie)) if dev_cookie else None
-                if not admin_caller and not caller_dev:
-                    self._send_json(401, {"ok": False, "error": "unauthorized", "message": "Admin session or valid trusted-device token required."})
-                    return
-                data, _ = self._read_json()
-                revoke_all = bool(admin_caller and isinstance(data, dict) and data.get("revoke_all", True))
-                if tok:
-                    ctx.db.delete_session(hash_token(tok))
-                if dev_cookie:
-                    ctx.db.revoke_trusted_device(hash_token(dev_cookie))
-                local_dev = load_local_device_token(RUNTIME_DIR)
-                if local_dev and local_dev.get("device_token"):
-                    ctx.db.revoke_trusted_device(hash_token(str(local_dev["device_token"])))
-                if revoke_all:
-                    ctx.db.revoke_all_trusted_devices()
-                    ctx.db.delete_all_sessions()
-                clear_local_device_token(RUNTIME_DIR)
-                secure_flag = "; Secure" if self._is_https() else ""
-                raw = json.dumps({"ok": True, "device_revoked": True, "revoked_all": revoke_all}).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Content-Length", str(len(raw)))
-                self._set_common_headers(is_api=True)
-                self.send_header("Set-Cookie", f"{SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{secure_flag}")
-                self.send_header("Set-Cookie", f"{DEVICE_TOKEN_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{secure_flag}")
-                self.send_header("Set-Cookie", f"{DEVICE_UNLOCK_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{secure_flag}")
-                self.end_headers()
-                self.wfile.write(raw)
-                return
-
-            # All routes below require admin session
+            # All routes below require unlocked vault + active in-memory session
             admin = self._require_admin()
             if not admin:
                 return
 
-            if path == "/api/admin/auth/devices" and method == "GET":
-                include_revoked = (query.get("include_revoked") or ["0"])[0] in ("1", "true")
-                self._send_json(200, {"ok": True, "devices": ctx.db.list_trusted_devices(include_revoked=include_revoked)})
+            # V30: Vault Status & Manual Encrypted Save
+            if path == "/api/admin/vault/status" and method == "GET":
+                self._send_json(200, {"ok": True, "vault": ctx.get_vault_public_status()})
                 return
 
-            m_dev = re.match(r"^/api/admin/auth/devices/([^/]+)$", path)
-            if m_dev and method == "DELETE":
-                ok = ctx.db.revoke_trusted_device_by_id(m_dev.group(1))
-                self._send_json(200 if ok else 404, {"ok": ok, "message": "Trusted device revoked." if ok else "Device not found or already revoked."})
-                return
-
-            if path == "/api/admin/auth/change-password" and method == "POST":
-                data, err = self._read_json()
-                if err or data is None:
-                    self._send_json(400, {"ok": False, "error": "invalid_json", "message": err})
+            if path == "/api/admin/vault/save" and method == "POST":
+                if ctx.vault is None or not hasattr(ctx.vault, "save_encrypted"):
+                    self._send_json(400, {"ok": False, "error": "vault_unavailable", "message": "No active encrypted vault attached."})
                     return
-                current = str(data.get("current_password", ""))
-                new_pw = str(data.get("new_password", ""))
-                rec = ctx.db.get_admin_by_username(admin["username"])
-                if not rec or not verify_password(current, rec["password_hash"]):
-                    self._send_json(400, {"ok": False, "error": "invalid_password", "message": "Current password is incorrect."})
-                    return
-                if len(new_pw) < 8:
-                    self._send_json(400, {"ok": False, "error": "weak_password", "message": "New password must be at least 8 characters."})
-                    return
-                ctx.db.update_admin_password(admin["id"], hash_password(new_pw))
-                self._send_json(200, {"ok": True, "message": "Password updated successfully."})
+                try:
+                    info = ctx.vault.save_encrypted()
+                    self._send_json(200, {"ok": True, "vault": ctx.get_vault_public_status(), **info})
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": "vault_save_failed", "message": redact_secrets(str(exc))})
                 return
 
             if path == "/api/admin/dashboard" and method == "GET":
@@ -2397,7 +2144,7 @@ def make_handler(ctx: GatewayContext):
                         "ok": True,
                         "settings": safe_settings,
                         "webhook_inbound_secret_set": bool(WEBHOOK_DEFAULT_SECRET or raw_settings.get("webhook_inbound_secret")),
-                        "env_unlock_configured": bool(UNLOCK_CODE_HASH),
+                        "vault": ctx.get_vault_public_status(),
                         "effective_base_url": ctx.effective_base_url(self.headers),
                     },
                 )
@@ -2437,68 +2184,7 @@ def make_handler(ctx: GatewayContext):
                 )
                 return
 
-            # V29: Access Codes Management
-            if path == "/api/admin/access-codes" and method == "GET":
-                self._send_json(
-                    200,
-                    {
-                        "ok": True,
-                        "env_unlock_configured": bool(UNLOCK_CODE_HASH),
-                        "access_codes": ctx.db.list_access_codes(),
-                    },
-                )
-                return
-
-            if path == "/api/admin/access-codes" and method == "POST":
-                data, err = self._read_json()
-                if err or data is None:
-                    self._send_json(400, {"ok": False, "error": "invalid_json", "message": err})
-                    return
-                label = str(data.get("label", "Access Code")).strip()[:80] or "Access Code"
-                custom_code = str(data.get("code", "")).strip()
-                if custom_code:
-                    if len(custom_code) < 6:
-                        self._send_json(400, {"ok": False, "error": "weak_code", "message": "Access code must be at least 6 characters."})
-                        return
-                    plain_code = custom_code
-                else:
-                    import secrets as _secrets
-                    plain_code = _secrets.token_urlsafe(9)
-                expires_at = None
-                if data.get("expires_in_days") not in (None, "", 0, "0"):
-                    try:
-                        days = max(1, min(3650, int(data["expires_in_days"])))
-                        from datetime import timedelta as _td
-                        expires_at = (datetime.now(timezone.utc) + _td(days=days)).replace(microsecond=0).isoformat()
-                    except (TypeError, ValueError):
-                        self._send_json(400, {"ok": False, "error": "invalid_expiry", "message": "expires_in_days must be a valid integer."})
-                        return
-                code_hash, code_salt = hash_otp(plain_code)
-                rec = ctx.db.create_access_code(label=label, code_hash=code_hash, code_salt=code_salt, expires_at=expires_at)
-                self._send_json(
-                    201,
-                    {
-                        "ok": True,
-                        "access_code": rec,
-                        "plain_code": plain_code,
-                        "warning": "Save this access code now. It is stored hashed and will not be shown again.",
-                    },
-                )
-                return
-
-            m_ac_rev = re.match(r"^/api/admin/access-codes/([^/]+)/revoke$", path)
-            if m_ac_rev and method == "POST":
-                ok = ctx.db.revoke_access_code(m_ac_rev.group(1))
-                self._send_json(200 if ok else 404, {"ok": ok, "message": "Access code revoked." if ok else "Access code not found or already revoked."})
-                return
-
-            m_ac = re.match(r"^/api/admin/access-codes/([^/]+)$", path)
-            if m_ac and method == "DELETE":
-                ok = ctx.db.delete_access_code(m_ac.group(1))
-                self._send_json(200 if ok else 404, {"ok": ok, "message": "Access code deleted." if ok else "Access code not found."})
-                return
-
-            # V29: Server-side API Connection Tester (never logs raw API key)
+            # V30: Server-side API Connection Tester (never logs raw API key)
             if path == "/api/admin/api-test" and method == "POST":
                 data, err = self._read_json()
                 if err or data is None:
@@ -2654,7 +2340,7 @@ def make_handler(ctx: GatewayContext):
                     return
                 eid = ctx.dispatch_webhook_event(
                     "automation.event",
-                    {"type": "webhook_test", "webhook_id": wh["id"], "message": "Test event from ND WhatsApp Gateway V29"},
+                    {"type": "webhook_test", "webhook_id": wh["id"], "message": "Test event from ND WhatsApp Gateway V30"},
                 )
                 self._send_json(200, {"ok": True, "event_id": eid, "message": "Test webhook event dispatched asynchronously."})
                 return
@@ -2682,8 +2368,14 @@ def make_handler(ctx: GatewayContext):
                     return
 
             if path == "/api/admin/backup" and method == "GET":
-                data = ctx.db.export_backup_bytes()
-                self._send_bytes(200, data, "application/octet-stream", filename="nd_gateway_backup.db", is_api=True)
+                if ctx.vault is not None and hasattr(ctx.vault, "export_encrypted_backup_bytes"):
+                    try:
+                        blob = ctx.vault.export_encrypted_backup_bytes()
+                        self._send_bytes(200, blob, "application/octet-stream", filename="nd_gateway_backup.db.enc", is_api=True)
+                    except Exception as exc:
+                        self._send_json(500, {"ok": False, "error": "backup_failed", "message": redact_secrets(str(exc))})
+                    return
+                self._send_json(403, {"ok": False, "error": "encrypted_vault_required", "message": "Encrypted backup requires an unlocked vault."})
                 return
 
             self._send_json(404, {"ok": False, "error": "not_found", "message": "Admin endpoint not found."})

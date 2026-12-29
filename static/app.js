@@ -17,7 +17,7 @@
   };
 
   const VIEW_META = {
-    dashboard: { title: "Dashboard", subtitle: "Live status, API metrics, and gateway health (V29)" },
+    dashboard: { title: "Dashboard", subtitle: "Live status, API metrics, and gateway health (V30)" },
     connection: { title: "WhatsApp Connection", subtitle: "Authorized QR-based WhatsApp Web session manager" },
     keys: { title: "API Key Management", subtitle: "Generate, regenerate, test, close, and revoke independent API keys" },
     applications: { title: "Applications", subtitle: "Create, edit, disable, or delete external projects like Naidu Nexus" },
@@ -29,7 +29,7 @@
     history: { title: "Message History", subtitle: "Searchable delivery ledger with CSV export" },
     webhooks: { title: "Webhooks & Events", subtitle: "HMAC-SHA256 signed outbound webhooks & inbound event log" },
     docs: { title: "API Documentation", subtitle: "REST v1 reference, multipart uploads, webhooks & live API tester" },
-    settings: { title: "Settings", subtitle: "Access codes, trusted devices, gateway URL, browser engine & security" },
+    settings: { title: "Settings", subtitle: "Encrypted vault status, gateway URL, browser engine & security" },
   };
 
   // ---- Utilities ----
@@ -127,9 +127,9 @@
     } catch {
       data = { ok: false, message: `Unexpected response (HTTP ${res.status})` };
     }
-    if (res.status === 401 && path.startsWith("/api/admin/") && !path.includes("/auth/")) {
+    if ((res.status === 401 || res.status === 423) && path.startsWith("/api/admin/") && !path.includes("/auth/")) {
       state.admin = null;
-      showAuth(false);
+      showLocked();
     }
     return { status: res.status, ok: res.ok && data.ok !== false, data };
   }
@@ -198,42 +198,32 @@
   $("#modal-close").addEventListener("click", closeModal);
   $("#modal-backdrop").addEventListener("click", closeModal);
 
-  // ---- Auth Flow (V29: Access-Code + Trusted Device only; GitHub login removed) ----
-  function showAuth(needsSetup, opts = {}) {
-    state.needsSetup = needsSetup;
+  // ---- Vault Lock Gate (V30: native startup unlock only; no web setup/bypass/remember-me) ----
+  function showLocked(message) {
     stopWaPoll();
+    state.admin = null;
     $("#app-shell").classList.add("hidden");
     $("#auth-screen").classList.remove("hidden");
-    const authErr = $("#auth-error");
-    const uErr = $("#unlock-error");
-    const sErr = $("#access-setup-error");
-    if (authErr) authErr.classList.add("hidden");
-    if (uErr) uErr.classList.add("hidden");
-    if (sErr) sErr.classList.add("hidden");
-
-    const uForm = $("#unlock-form");
-    const sForm = $("#access-setup-form");
-    const brandBlock = $("#auth-brand-block");
-    if (brandBlock) brandBlock.classList.remove("hidden");
-    document.title = "ND WhatsApp Gateway V29 | Access";
-
-    if (opts.serverError) {
-      uForm.classList.add("hidden");
-      sForm.classList.add("hidden");
-      $("#auth-subtitle").textContent = "Could not connect to the gateway. Verify it is running and retry.";
-      return;
+    document.title = "ND WhatsApp Gateway V30 | Locked";
+    const sub = $("#auth-subtitle");
+    if (sub) {
+      sub.textContent = message || "Vault is locked. Launch the application and unlock using the native private-phrase dialog and folder picker.";
     }
+    const errEl = $("#auth-error");
+    if (errEl) errEl.classList.add("hidden");
+  }
 
-    if (opts.needsAccessSetup) {
-      uForm.classList.add("hidden");
-      sForm.classList.remove("hidden");
-      $("#auth-subtitle").textContent = "Create your owner access code to protect this local gateway.";
-      return;
-    }
+  // Backward-compatible internal alias used by api() 401/423 handler
+  function showAuth() {
+    showLocked("Vault is locked or session expired. Restart the application to unlock.");
+  }
 
-    sForm.classList.add("hidden");
-    uForm.classList.remove("hidden");
-    $("#auth-subtitle").textContent = "Enter your access code to unlock this device.";
+  const retryBtn = $("#vault-retry-btn");
+  if (retryBtn) {
+    retryBtn.addEventListener("click", () => {
+      _bootInFlight = false;
+      boot();
+    });
   }
 
   // Disable right-click and common view-source/inspect shortcuts
@@ -249,84 +239,27 @@
     }
   });
 
-  $("#access-setup-form").addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const errEl = $("#access-setup-error");
-    errEl.classList.add("hidden");
-    const code = $("#setup-code").value.trim();
-    const confirmCode = $("#setup-code-confirm").value.trim();
-    const label = $("#setup-code-label").value.trim() || "Owner Access Code";
-    if (code.length < 6) {
-      errEl.textContent = "Access code must be at least 6 characters.";
-      errEl.classList.remove("hidden");
-      return;
-    }
-    if (code !== confirmCode) {
-      errEl.textContent = "Access codes do not match.";
-      errEl.classList.remove("hidden");
-      return;
-    }
-    const btn = $("#access-setup-submit");
-    btn.disabled = true;
-    try {
-      const r = await api("/api/admin/auth/access-setup", { method: "POST", body: { code, label } });
-      if (!r.ok) {
-        errEl.textContent = r.data.message || "Could not create access code.";
-        errEl.classList.remove("hidden");
-        return;
-      }
-      $("#setup-code").value = "";
-      $("#setup-code-confirm").value = "";
-      toast("Access code created & this device is now trusted.", "ok");
-      boot();
-    } finally {
-      btn.disabled = false;
-    }
-  });
-
-  $("#unlock-form").addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const errEl = $("#unlock-error");
-    errEl.classList.add("hidden");
-    const code = $("#unlock-code").value;
-    const btn = $("#unlock-submit");
-    btn.disabled = true;
-    try {
-      const r = await api("/api/admin/auth/unlock", { method: "POST", body: { code } });
-      if (!r.ok) {
-        errEl.textContent = r.data.message || "Access denied.";
-        errEl.classList.remove("hidden");
-        return;
-      }
-      $("#unlock-code").value = "";
-      boot();
-    } finally {
-      btn.disabled = false;
-    }
-  });
-
   function showApp() {
-    document.title = "ND WhatsApp Gateway V29 | Naidu Digital";
+    document.title = "ND WhatsApp Gateway V30 | Naidu Digital";
     $("#auth-screen").classList.add("hidden");
     $("#app-shell").classList.remove("hidden");
-    const name = state.admin?.full_name || state.admin?.username || "Owner";
+    const name = state.admin?.full_name || "Vault Owner";
     $("#user-display-name").textContent = name;
     $("#user-avatar").textContent = name.charAt(0).toUpperCase();
     navigate(state.view || "dashboard");
   }
 
-  $("#logout-btn").addEventListener("click", async () => {
-    await api("/api/admin/auth/logout", { method: "POST", body: { revoke_device: false } });
-    state.admin = null;
-    toast("Signed out. This device remains trusted for quick re-entry.", "info");
-    boot();
-  });
-
-  $("#lock-device-btn").addEventListener("click", async () => {
-    await api("/api/admin/auth/logout", { method: "POST", body: { revoke_device: true } });
-    state.admin = null;
-    toast("Device locked. Access Code required on next entry.", "ok");
-    showAuth(false, { needsDeviceUnlock: true });
+  $("#lock-vault-btn").addEventListener("click", async () => {
+    const btn = $("#lock-vault-btn");
+    btn.disabled = true;
+    btn.textContent = "Encrypting & Locking...";
+    try {
+      await api("/api/admin/auth/lock", { method: "POST" });
+    } finally {
+      state.admin = null;
+      showLocked("Vault encrypted, key cleared, and locked. Re-launch the application to unlock again.");
+      toast("Vault locked safely.", "ok");
+    }
   });
 
   // ---- Navigation & Mobile Drawer ----
@@ -2468,37 +2401,24 @@ Create a clean, reusable backend service module (sendMessage, sendPdf, sendInvoi
             </div>
             <div class="row">
               <button type="submit" class="btn btn-gold">Save Settings</button>
-              <a class="btn btn-outline" href="/api/admin/backup" download>Download SQLite Backup</a>
+              <a class="btn btn-outline" href="/api/admin/backup" download>Download Encrypted Backup (.enc)</a>
             </div>
           </form>
         </div>
 
-        <div class="card">
-          <div class="card-title" style="margin-bottom:14px;">Access Codes (Startup Gate)</div>
-          <div class="small muted" style="margin-bottom:10px;">Manage hashed access codes used to unlock this gateway on new or locked devices. Expired or revoked codes are rejected immediately.</div>
-          <form id="ac-create-form" class="grid-3" style="align-items:end; margin-bottom:12px;">
-            <div class="field"><label>Label</label><input id="ac-label" placeholder="e.g. Mobile Phone Code" required /></div>
-            <div class="field"><label>Custom Code (optional, min 6)</label><input id="ac-code" type="password" placeholder="Leave blank to auto-generate" autocomplete="new-password" /></div>
-            <div class="row" style="gap:8px; align-items:end;">
-              <div class="field" style="flex:1;"><label>Expiry Days</label><input id="ac-days" type="number" min="0" placeholder="0 = never" /></div>
-              <button type="submit" class="btn btn-gold">Create</button>
+        <div class="card card-cream stack-sm">
+          <div class="row-between">
+            <div>
+              <div class="card-title">Encrypted Vault Status (V30)</div>
+              <div class="small muted">All data lives inside your selected <strong>ND WhatsApp Gateway</strong> folder encrypted with <strong>AES-256-GCM + scrypt</strong>.</div>
             </div>
-          </form>
-          <div id="access-codes-list" class="small muted">Loading access codes...</div>
-        </div>
-
-        <div class="card">
-          <div class="card-title" style="margin-bottom:14px;">Trusted Devices</div>
-          <div id="trusted-devices-list" class="small muted">Loading authorized devices...</div>
-        </div>
-
-        <div class="card">
-          <div class="card-title" style="margin-bottom:14px;">Change Administrator Password</div>
-          <form id="pw-form" class="grid-3" style="align-items:end;">
-            <div class="field"><label>Current Password</label><input id="pw-cur" type="password" required /></div>
-            <div class="field"><label>New Password (min 8 chars)</label><input id="pw-new" type="password" required minlength="8" /></div>
-            <button type="submit" class="btn btn-navy">Update Password</button>
-          </form>
+            <button type="button" id="vault-save-now-btn" class="btn btn-navy btn-sm">Save Encrypted Snapshot</button>
+          </div>
+          <div id="vault-status-box" class="small muted">Loading vault metadata...</div>
+          <div class="small muted">
+            Security note: The gateway starts locked on every launch. There are no trusted-device bypasses, no saved phrases, and no persistent login cookies.
+            While running, SQLite and Chromium use a restricted temporary working folder that is re-encrypted and removed on clean shutdown/lock (unexpected power loss or SSD wear-leveling cannot guarantee physical erasure).
+          </div>
         </div>
       </div>
     `;
@@ -2524,112 +2444,32 @@ Create a clean, reusable backend service module (sendMessage, sendPdf, sendInvoi
       else toast(res.data.message || "Failed to save settings.", "err");
     };
 
-    $("#pw-form").onsubmit = async (e) => {
-      e.preventDefault();
-      const res = await api("/api/admin/auth/change-password", {
-        method: "POST",
-        body: { current_password: $("#pw-cur").value, new_password: $("#pw-new").value },
-      });
-      if (res.ok) {
-        $("#pw-cur").value = "";
-        $("#pw-new").value = "";
-        toast("Administrator password updated.", "ok");
+    function paintVaultBox(v) {
+      const box = $("#vault-status-box");
+      if (!box || !v) return;
+      const files = (v.encrypted_files || []).length ? v.encrypted_files.join(", ") : "Pending first save";
+      box.innerHTML = `
+        <div><strong>Cipher:</strong> ${esc(v.cipher || "AES-256-GCM")} • <strong>KDF:</strong> ${esc(v.kdf || "scrypt")} • <strong>Folder:</strong> ${esc(v.vault_folder_name || "ND WhatsApp Gateway")}</div>
+        <div><strong>Last Encrypted Save:</strong> ${v.last_saved_at ? fmtDate(v.last_saved_at) : "Not yet saved in this session"}</div>
+        <div><strong>Encrypted Files:</strong> <span class="mono">${esc(files)}</span></div>
+      `;
+    }
+    paintVaultBox(r.data.vault);
+
+    $("#vault-save-now-btn").onclick = async () => {
+      const btn = $("#vault-save-now-btn");
+      btn.disabled = true;
+      btn.textContent = "Encrypting...";
+      const sv = await api("/api/admin/vault/save", { method: "POST" });
+      btn.disabled = false;
+      btn.textContent = "Save Encrypted Snapshot";
+      if (sv.ok) {
+        paintVaultBox(sv.data.vault);
+        toast("Encrypted vault snapshot saved & verified!", "ok");
       } else {
-        toast(res.data.message || "Could not update password.", "err");
+        toast(sv.data.message || "Could not save vault snapshot.", "err");
       }
     };
-
-    // Load Access Codes list
-    $("#ac-create-form").onsubmit = async (e) => {
-      e.preventDefault();
-      const body = {
-        label: $("#ac-label").value.trim(),
-        code: $("#ac-code").value.trim(),
-        expires_in_days: $("#ac-days").value ? Number($("#ac-days").value) : null,
-      };
-      const cr = await api("/api/admin/access-codes", { method: "POST", body });
-      if (!cr.ok) { toast(cr.data.message || "Could not create access code.", "err"); return; }
-      $("#ac-label").value = "";
-      $("#ac-code").value = "";
-      $("#ac-days").value = "";
-      openModal({
-        title: "Access Code Created — Save Now",
-        bodyHtml: `<div class="stack-sm"><div class="alert alert-warn">${esc(cr.data.warning)}</div><input type="text" readonly class="mono" value="${esc(cr.data.plain_code)}" /></div>`,
-        footerHtml: `<button class="btn btn-gold" id="ac-copy-btn">Copy Code</button><button class="btn btn-cream" id="ac-done-btn">Done</button>`,
-        onMount: () => {
-          $("#ac-copy-btn").onclick = () => copyText(cr.data.plain_code, "Access code copied!");
-          $("#ac-done-btn").onclick = () => { closeModal(); renderSettings(); };
-        },
-      });
-    };
-
-    api("/api/admin/access-codes").then((ar) => {
-      const box = $("#access-codes-list");
-      if (!box) return;
-      const codes = (ar.ok && ar.data.access_codes) || [];
-      if (!codes.length) {
-        box.textContent = ar.data?.env_unlock_configured
-          ? "Configured via environment variable ND_UNLOCK_CODE_HASH."
-          : "No database access codes created yet.";
-        return;
-      }
-      box.innerHTML = codes.map((c) => `
-        <div class="row-between" style="padding:8px 0; border-bottom:1px solid var(--border);">
-          <div>
-            <strong>${esc(c.label)}</strong>
-            <span class="pill ${c.is_active ? "pill-ok" : "pill-err"}" style="margin-left:6px;">${c.is_active ? "Active" : "Revoked"}</span>
-            <div class="small muted">Expires: ${c.expires_at ? fmtDate(c.expires_at) : "Never"} • Last used: ${fmtDate(c.last_used_at)}</div>
-          </div>
-          <div class="row" style="gap:6px;">
-            ${c.is_active ? `<button type="button" class="btn btn-outline btn-sm" data-revoke-ac="${esc(c.id)}">Revoke</button>` : ""}
-            <button type="button" class="btn btn-danger btn-sm" data-del-ac="${esc(c.id)}">Delete</button>
-          </div>
-        </div>
-      `).join("");
-      $$("[data-revoke-ac]").forEach((btn) => {
-        btn.onclick = async () => {
-          const rv = await api(`/api/admin/access-codes/${btn.dataset.revokeAc}/revoke`, { method: "POST" });
-          if (rv.ok) { toast("Access code revoked.", "ok"); renderSettings(); }
-        };
-      });
-      $$("[data-del-ac]").forEach((btn) => {
-        btn.onclick = async () => {
-          const dv = await api(`/api/admin/access-codes/${btn.dataset.delAc}`, { method: "DELETE" });
-          if (dv.ok) { toast("Access code deleted.", "ok"); renderSettings(); }
-        };
-      });
-    });
-
-    // Load Trusted Devices list
-    api("/api/admin/auth/devices").then((dr) => {
-      const box = $("#trusted-devices-list");
-      if (!box) return;
-      const devs = (dr.ok && dr.data.devices) || [];
-      if (!devs.length) {
-        box.textContent = "No active trusted devices registered.";
-        return;
-      }
-      box.innerHTML = devs.map((d) => `
-        <div class="row-between" style="padding:8px 0; border-bottom:1px solid var(--border);">
-          <div>
-            <strong>${esc(d.device_name || "Authorized Device")}</strong>
-            <div class="small muted">Last used: ${fmtDate(d.last_used_at)} • Expires: ${fmtDate(d.expires_at)}</div>
-          </div>
-          <button type="button" class="btn btn-danger btn-sm" data-revoke-dev="${esc(d.id)}">Revoke</button>
-        </div>
-      `).join("");
-      $$("[data-revoke-dev]").forEach((btn) => {
-        btn.onclick = async () => {
-          const rv = await api(`/api/admin/auth/devices/${btn.dataset.revokeDev}`, { method: "DELETE" });
-          if (rv.ok) {
-            toast("Trusted device revoked.", "ok");
-            renderSettings();
-          } else {
-            toast(rv.data.message || "Failed to revoke device.", "err");
-          }
-        };
-      });
-    });
   }
 
   // ---- Boot (with timeout, single-flight guard, and recovery UI) ----
@@ -2639,29 +2479,24 @@ Create a clean, reusable backend service module (sendMessage, sendPdf, sendInvoi
     _bootInFlight = true;
     const authErr = $("#auth-error");
     const authSub = $("#auth-subtitle");
-    if (authSub) authSub.textContent = "Checking gateway session...";
+    if (authSub) authSub.textContent = "Checking gateway vault status...";
     try {
       const r = await api("/api/admin/auth/state", { timeoutMs: 12000 });
       if (!r.ok) {
-        showAuth(false, { serverError: true });
+        showLocked("Could not reach the gateway server. Verify it is running and retry.");
         if (authErr) {
           authErr.className = "alert alert-danger";
           authErr.classList.remove("hidden");
-          authErr.innerHTML = `${esc(r.data.message || "Could not verify session.")} <button type="button" id="boot-retry-btn" class="btn btn-cream btn-sm" style="margin-left:8px;">Retry</button>`;
-          const rb = $("#boot-retry-btn");
-          if (rb) rb.onclick = () => { authErr.classList.add("hidden"); _bootInFlight = false; boot(); };
+          authErr.textContent = r.data.message || "Could not verify vault status.";
         }
         return;
       }
-      if (r.data.authenticated && r.data.admin) {
-        state.admin = r.data.admin;
-        showApp();
-      } else {
-        showAuth(Boolean(r.data.needs_access_setup), {
-          needsAccessSetup: Boolean(r.data.needs_access_setup),
-          needsDeviceUnlock: Boolean(r.data.needs_device_unlock),
-        });
+      if (r.data.vault_locked || !r.data.authenticated) {
+        showLocked("Vault is locked. Launch the application and unlock via the native startup dialog.");
+        return;
       }
+      state.admin = r.data.admin;
+      showApp();
     } finally {
       _bootInFlight = false;
     }

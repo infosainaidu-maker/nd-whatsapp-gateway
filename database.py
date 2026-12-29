@@ -1,4 +1,4 @@
-"""SQLite WAL persistence layer for ND WhatsApp Gateway."""
+"""SQLite WAL persistence layer for ND WhatsApp Gateway V30 (stored inside encrypted vault)."""
 
 from __future__ import annotations
 
@@ -41,26 +41,6 @@ class Database:
             cur = self._conn.cursor()
             cur.executescript(
                 """
-                CREATE TABLE IF NOT EXISTS admins (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    username TEXT UNIQUE NOT NULL,
-                    full_name TEXT NOT NULL DEFAULT 'Administrator',
-                    password_hash TEXT NOT NULL,
-                    created_at TEXT NOT NULL,
-                    last_login_at TEXT
-                );
-
-                CREATE TABLE IF NOT EXISTS admin_sessions (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    admin_id INTEGER NOT NULL,
-                    token_hash TEXT UNIQUE NOT NULL,
-                    created_at TEXT NOT NULL,
-                    expires_at TEXT NOT NULL,
-                    ip_address TEXT,
-                    user_agent TEXT,
-                    FOREIGN KEY (admin_id) REFERENCES admins(id) ON DELETE CASCADE
-                );
-
                 CREATE TABLE IF NOT EXISTS applications (
                     id TEXT PRIMARY KEY,
                     name TEXT UNIQUE NOT NULL,
@@ -160,29 +140,6 @@ class Database:
                     updated_at TEXT NOT NULL
                 );
 
-                CREATE TABLE IF NOT EXISTS trusted_devices (
-                    id TEXT PRIMARY KEY,
-                    device_token_hash TEXT UNIQUE NOT NULL,
-                    device_name TEXT NOT NULL DEFAULT 'Authorized Device',
-                    github_login TEXT NOT NULL DEFAULT '',
-                    created_at TEXT NOT NULL,
-                    last_used_at TEXT NOT NULL,
-                    expires_at TEXT NOT NULL,
-                    revoked_at TEXT
-                );
-
-                CREATE TABLE IF NOT EXISTS access_codes (
-                    id TEXT PRIMARY KEY,
-                    label TEXT NOT NULL DEFAULT 'Owner Access Code',
-                    code_hash TEXT NOT NULL,
-                    code_salt TEXT NOT NULL,
-                    is_active INTEGER NOT NULL DEFAULT 1,
-                    expires_at TEXT,
-                    created_at TEXT NOT NULL,
-                    last_used_at TEXT,
-                    revoked_at TEXT
-                );
-
                 CREATE TABLE IF NOT EXISTS inbox_messages (
                     id TEXT PRIMARY KEY,
                     wa_message_id TEXT UNIQUE,
@@ -244,6 +201,9 @@ class Database:
             if "state_details" not in msg_cols:
                 cur.execute("ALTER TABLE messages ADD COLUMN state_details TEXT")
             cur.execute("CREATE INDEX IF NOT EXISTS idx_messages_idempotency ON messages(idempotency_key)")
+            # V30: Ensure obsolete credential / trusted-device tables are never kept
+            for legacy_tbl in ("trusted_devices", "access_codes", "admin_sessions", "admins"):
+                cur.execute(f"DROP TABLE IF EXISTS {legacy_tbl}")
             self._conn.commit()
 
     def _seed_defaults(self) -> None:
@@ -286,139 +246,29 @@ class Database:
             rows = self._conn.execute(sql, params).fetchall()
             return [dict(r) for r in rows]
 
-    # ---------- Admin & Sessions ----------
+    # ---------- Lifecycle & Integrity (V30 Vault) ----------
 
-    def has_admin(self) -> bool:
-        row = self.query_one("SELECT COUNT(*) AS cnt FROM admins")
-        return bool(row and row["cnt"] > 0)
+    def verify_integrity(self) -> bool:
+        with self._lock:
+            row = self._conn.execute("PRAGMA integrity_check;").fetchone()
+            return bool(row and str(row[0]).lower() == "ok")
 
-    def create_admin(self, username: str, full_name: str, password_hash: str) -> dict[str, Any]:
-        now = utc_now_iso()
-        cur = self.execute(
-            "INSERT INTO admins (username, full_name, password_hash, created_at) VALUES (?, ?, ?, ?)",
-            (username.strip().lower(), full_name.strip() or "Administrator", password_hash, now),
-        )
-        return self.query_one(
-            "SELECT id, username, full_name, created_at, last_login_at FROM admins WHERE id = ?",
-            (cur.lastrowid,),
-        ) or {}
+    def checkpoint(self) -> None:
+        with self._lock:
+            self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            self._conn.commit()
 
-    def get_admin_by_username(self, username: str) -> dict[str, Any] | None:
-        return self.query_one(
-            "SELECT * FROM admins WHERE username = ?",
-            (username.strip().lower(),),
-        )
-
-    def update_admin_login(self, admin_id: int) -> None:
-        self.execute("UPDATE admins SET last_login_at = ? WHERE id = ?", (utc_now_iso(), admin_id))
-
-    def update_admin_password(self, admin_id: int, new_hash: str) -> None:
-        self.execute("UPDATE admins SET password_hash = ? WHERE id = ?", (new_hash, admin_id))
-
-    def create_session(
-        self,
-        admin_id: int,
-        token_hash: str,
-        ttl_hours: int,
-        ip_address: str = "",
-        user_agent: str = "",
-    ) -> str:
-        now = datetime.now(timezone.utc)
-        expires = now + timedelta(hours=max(1, ttl_hours))
-        expires_iso = expires.strftime("%Y-%m-%dT%H:%M:%SZ")
-        self.execute(
-            """
-            INSERT INTO admin_sessions (admin_id, token_hash, created_at, expires_at, ip_address, user_agent)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (admin_id, token_hash, now.strftime("%Y-%m-%dT%H:%M:%SZ"), expires_iso, ip_address, user_agent[:240]),
-        )
-        return expires_iso
-
-    def get_session_admin(self, token_hash: str) -> dict[str, Any] | None:
-        now = utc_now_iso()
-        return self.query_one(
-            """
-            SELECT a.id, a.username, a.full_name, a.created_at, a.last_login_at, s.expires_at
-            FROM admin_sessions s
-            JOIN admins a ON a.id = s.admin_id
-            WHERE s.token_hash = ? AND s.expires_at > ?
-            """,
-            (token_hash, now),
-        )
-
-    def delete_session(self, token_hash: str) -> None:
-        self.execute("DELETE FROM admin_sessions WHERE token_hash = ?", (token_hash,))
-
-    def delete_all_sessions(self) -> None:
-        self.execute("DELETE FROM admin_sessions")
-
-    def purge_expired_sessions(self) -> None:
-        self.execute("DELETE FROM admin_sessions WHERE expires_at <= ?", (utc_now_iso(),))
-
-    # ---------- Trusted Devices ----------
-
-    def create_trusted_device(
-        self,
-        device_token_hash: str,
-        device_name: str = "Authorized Device",
-        github_login: str = "",
-        ttl_hours: int = 8760,
-    ) -> dict[str, Any]:
-        dev_id = f"dev_{secrets.token_hex(6)}"
-        now_dt = datetime.now(timezone.utc)
-        now = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
-        expires = (now_dt + timedelta(hours=max(1, ttl_hours))).strftime("%Y-%m-%dT%H:%M:%SZ")
-        self.execute(
-            """
-            INSERT INTO trusted_devices
-            (id, device_token_hash, device_name, github_login, created_at, last_used_at, expires_at, revoked_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
-            """,
-            (dev_id, device_token_hash, device_name[:120], github_login.strip().lower(), now, now, expires),
-        )
-        return self.query_one("SELECT * FROM trusted_devices WHERE id = ?", (dev_id,)) or {}
-
-    def get_trusted_device(self, device_token_hash: str) -> dict[str, Any] | None:
-        now = utc_now_iso()
-        return self.query_one(
-            """
-            SELECT * FROM trusted_devices
-            WHERE device_token_hash = ? AND revoked_at IS NULL AND expires_at > ?
-            """,
-            (device_token_hash, now),
-        )
-
-    def touch_trusted_device(self, dev_id: str) -> None:
-        self.execute("UPDATE trusted_devices SET last_used_at = ? WHERE id = ?", (utc_now_iso(), dev_id))
-
-    def revoke_trusted_device(self, device_token_hash: str) -> bool:
-        cur = self.execute(
-            "UPDATE trusted_devices SET revoked_at = ? WHERE device_token_hash = ? AND revoked_at IS NULL",
-            (utc_now_iso(), device_token_hash),
-        )
-        return cur.rowcount > 0
-
-    def revoke_all_trusted_devices(self) -> None:
-        self.execute("UPDATE trusted_devices SET revoked_at = ? WHERE revoked_at IS NULL", (utc_now_iso(),))
-
-    def list_trusted_devices(self, include_revoked: bool = False) -> list[dict[str, Any]]:
-        if include_revoked:
-            return self.query_all(
-                "SELECT id, device_name, github_login, created_at, last_used_at, expires_at, revoked_at "
-                "FROM trusted_devices ORDER BY last_used_at DESC"
-            )
-        return self.query_all(
-            "SELECT id, device_name, github_login, created_at, last_used_at, expires_at, revoked_at "
-            "FROM trusted_devices WHERE revoked_at IS NULL ORDER BY last_used_at DESC"
-        )
-
-    def revoke_trusted_device_by_id(self, dev_id: str) -> bool:
-        cur = self.execute(
-            "UPDATE trusted_devices SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
-            (utc_now_iso(), dev_id),
-        )
-        return cur.rowcount > 0
+    def close(self) -> None:
+        with self._lock:
+            try:
+                self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                self._conn.commit()
+            except Exception:
+                pass
+            try:
+                self._conn.close()
+            except Exception:
+                pass
 
     # ---------- Settings ----------
 
@@ -1057,67 +907,7 @@ class Database:
             self._conn.commit()
         return self.path.read_bytes()
 
-    # ---------- V29 Access Codes ----------
-
-    def has_any_access_code(self, active_only: bool = False) -> bool:
-        if active_only:
-            now = utc_now_iso()
-            row = self.query_one(
-                "SELECT COUNT(*) AS cnt FROM access_codes "
-                "WHERE is_active = 1 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)",
-                (now,),
-            )
-        else:
-            row = self.query_one("SELECT COUNT(*) AS cnt FROM access_codes")
-        return bool(row and row["cnt"] > 0)
-
-    def create_access_code(
-        self,
-        label: str,
-        code_hash: str,
-        code_salt: str,
-        expires_at: str | None = None,
-    ) -> dict[str, Any]:
-        cid = f"ac_{secrets.token_hex(6)}"
-        now = utc_now_iso()
-        self.execute(
-            """
-            INSERT INTO access_codes (id, label, code_hash, code_salt, is_active, expires_at, created_at)
-            VALUES (?, ?, ?, ?, 1, ?, ?)
-            """,
-            (cid, (label or "Owner Access Code").strip()[:80], code_hash, code_salt, expires_at, now),
-        )
-        return self.query_one(
-            "SELECT id, label, is_active, expires_at, created_at, last_used_at, revoked_at FROM access_codes WHERE id = ?",
-            (cid,),
-        ) or {}
-
-    def list_access_codes(self) -> list[dict[str, Any]]:
-        return self.query_all(
-            "SELECT id, label, is_active, expires_at, created_at, last_used_at, revoked_at "
-            "FROM access_codes ORDER BY created_at DESC"
-        )
-
-    def get_active_access_codes_for_verify(self) -> list[dict[str, Any]]:
-        return self.query_all(
-            "SELECT id, label, code_hash, code_salt, is_active, expires_at, revoked_at FROM access_codes"
-        )
-
-    def touch_access_code(self, code_id: str) -> None:
-        self.execute("UPDATE access_codes SET last_used_at = ? WHERE id = ?", (utc_now_iso(), code_id))
-
-    def revoke_access_code(self, code_id: str) -> bool:
-        cur = self.execute(
-            "UPDATE access_codes SET is_active = 0, revoked_at = ? WHERE id = ? AND is_active = 1",
-            (utc_now_iso(), code_id),
-        )
-        return cur.rowcount > 0
-
-    def delete_access_code(self, code_id: str) -> bool:
-        cur = self.execute("DELETE FROM access_codes WHERE id = ?", (code_id,))
-        return cur.rowcount > 0
-
-    # ---------- V29 API Key Regeneration ----------
+    # ---------- V29/V30 API Key Regeneration ----------
 
     def regenerate_api_key(
         self, key_id: str, new_prefix: str, new_last4: str, new_hash: str

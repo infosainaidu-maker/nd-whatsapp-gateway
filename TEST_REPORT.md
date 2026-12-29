@@ -1,54 +1,54 @@
-# ND WhatsApp Gateway CRM — V29 Test Report (Source-Only)
+# ND WhatsApp Gateway CRM — V30 Test Report (Source-Only)
 
-**Version:** `2.9.0` (V29)  
+**Version:** `3.0.0` (V30)  
 **Date:** 2026-12-29  
-**Environment:** Windows 10, Python 3.12, Node.js (`node --check`), Git  
+**Environment:** Windows 10, Python 3.12, `cryptography 51.0.1`, `hashlib.scrypt`, `tkinter`, Node.js (`node --check`), Git  
 **Scope:** Source-only update — `exe/NDWhatsAppGateway_v28.exe` was **NOT touched**.
 
 ## 1. V28 EXE Untouched Verification
 
-| Check | Baseline (Before V29) | After V29 | Status |
+| Check | Baseline (Before V30) | After V30 | Status |
 |---|---|---|---|
 | Path | `exe/NDWhatsAppGateway_v28.exe` | `exe/NDWhatsAppGateway_v28.exe` | UNTOUCHED |
 | Size | `76265790` bytes | `76265790` bytes | MATCH |
-| Last Write UTC | `2026-12-29T16:41:25.2732653Z` | `2026-12-29T16:41:25.2732653Z` | MATCH |
 | SHA-256 | `18A84693CF9BD3BFAC3DCBE06D6E4D59645BFF29C285068C37124BAA4D9183C7` | `18A84693CF9BD3BFAC3DCBE06D6E4D59645BFF29C285068C37124BAA4D9183C7` | MATCH |
 
-## 2. Automated Checks Performed
+## 2. Automated Verification Commands
 
 | Check | Command | Result |
 |---|---|---|
-| Python Syntax | `python -m py_compile app.py config.py database.py device_auth.py doc_utils.py file_validation.py security.py server.py whatsapp_service.py tests\test_v29.py` | **PASS** (`PY_COMPILE_OK`) |
+| Python Syntax | `python -m py_compile app.py config.py database.py device_auth.py doc_utils.py file_validation.py security.py server.py vault_manager.py whatsapp_service.py tests\test_v30.py` | **PASS** (`PY_COMPILE_OK`) |
 | JavaScript Syntax | `node --check static\app.js` | **PASS** (`EXIT=0`) |
-| V29 Test Suite | `python -m unittest discover -s tests -p "test_*.py" -v` | **PASS** (`12/12` in `7.297s`) |
-| Fresh `app.py` Smoke Test | Isolated `ND_DATA_DIR`, port `18799`, `ND_NO_BROWSER=1` | **PASS** (`version=2.9.0`, `github_required=False`, `mode=local`, `needs_access_code=True`, `needs_setup=True`, `has_access_setup=True`, `has_github_btn=False`) |
+| CI Static Security Check | `VERSION == config.APP_VERSION == '3.0.0'` & legacy HTML elements removed | **PASS** (`CI_STATIC_CHECK_OK: 3.0.0`) |
+| V30 Automated Test Suite | `python -m unittest discover -s tests -p "test_*.py" -v` | **PASS** (`13/13` in `4.439s`) |
 
-## 3. Feature Verification Matrix
+## 3. Feature & Security Test Matrix (20 Checks)
 
-| # | Test Requirement | Status | Evidence |
+| # | Requirement | Status | Evidence |
 |---|---|---|---|
-| 1 | Fresh application startup | **PASS** | Live `app.py` smoke test on temp `ND_DATA_DIR` returned HTTP 200 |
-| 2 | Access-code screen appears | **PASS** | `/api/admin/auth/state` returns `needs_access_code: true`, `needs_access_setup: true`; HTML contains `#access-setup-form` and `#unlock-form` |
-| 3 | Valid access code works | **PASS** | `test_access_code_lifecycle_and_trusted_device` |
-| 4 | Invalid, expired & revoked access codes rejected | **PASS** | `test_access_code_lifecycle_and_trusted_device` (`403` for wrong, revoked, and expired codes; `400` for weak setup code) |
-| 5 | Trusted device remains authorized after restart | **PASS** | `test_access_code_lifecycle_and_trusted_device` (fresh cookie jar restored via local device token) |
-| 6 | No GitHub login popup, button, or redirect | **PASS** | `test_github_login_removed_from_ui_and_config` + `/api/admin/auth/github/start` & `/callback` return `410 Gone` |
-| 7 | API key generation, validation & regeneration | **PASS** | `test_api_key_regenerate_test_and_request_id` (old key returns `401`, new key returns `200`, `request_id` + `X-Request-ID` present) |
-| 8 | Invalid API key rejected | **PASS** | `test_api_key_regenerate_test_and_request_id` (`401`) |
-| 9 | Base URL & API connection test work | **PASS** | `POST /api/admin/api-test` verified in `test_api_key_regenerate_test_and_request_id` |
-| 10 | Async QR connect endpoint starts cleanly | **PASS** | `test_async_connect_returns_202_quickly` (`202`, `accepted: true`) |
-| 11 | No aggressive auto-reload during auth | **PASS** | `test_no_aggressive_reload_in_whatsapp_service` |
-| 12 | Real WhatsApp QR scan & session persistence | **MANUAL / BLOCKED** | Requires scanning live QR with an authorized WhatsApp mobile account |
-| 13 | Manual text sending (live WhatsApp) | **MANUAL / BLOCKED** | Requires active authenticated WhatsApp session & authorized recipient |
-| 14 | API text sending (live WhatsApp) | **MANUAL / BLOCKED** | Requires active authenticated WhatsApp session & authorized recipient |
-| 15 | Manual attachment upload UI (progress bar + multipart) | **PASS (syntax/backend)** / **LIVE MANUAL** | Frontend XHR multipart upload & progress bar syntax-checked; live WhatsApp send requires active mobile session |
-| 16 | API multipart attachment upload & idempotency | **PASS (mocked WA)** | `test_multipart_api_upload_and_idempotency_and_inbox` (multipart PDF `200`, duplicate prevented, truthful `sent_unconfirmed` `202`) |
-| 17 | Incoming/outgoing inbox (zero fake conversations) | **PASS (DB/API)** / **LIVE MANUAL** | Empty on fresh DB; outgoing messages recorded cleanly; live incoming polling requires active WhatsApp session |
-| 18 | Accurate/honest message statuses | **PASS** | `sent_unconfirmed` returns HTTP `202` and `ok: false`; never claims delivered without confirmation |
-| 19 | Webhooks & signed inbound events + dedup | **PASS** | `test_signed_inbound_webhook_and_admin_crud` (invalid signature `401`, valid HMAC `200`, duplicate replay prevented, secret omitted from list) |
-| 20 | Extended real-world stability soak test | **MANUAL / BLOCKED** | Requires long-running live WhatsApp session on user's machine |
+| 1 | Application starts locked | **PASS** | `test_locked_by_default_and_legacy_routes_410` (`vault_locked: true`, `authenticated: false`, `/api/admin/dashboard` returns `423`) |
+| 2 | No dashboard appears before unlocking | **PASS** | Backend returns `423`; frontend renders `#auth-screen` (`showLocked`) with no bypass |
+| 3 | Correct phrase decrypts existing vault | **PASS** | `test_vault_create_folder_encrypt_reopen_and_no_phrase_stored` |
+| 4 | Incorrect phrase fails | **PASS** | `VaultUnlockError` raised via AES-256-GCM tag verification |
+| 5 | Phrase never written to files or logs | **PASS** | Scanned all vault files + `ui_prefs.json` + `/api/admin/vault/status` |
+| 6 | No plaintext phrase or reusable hash in SQLite/vault | **PASS** | Confirmed raw phrase and SHA-256(phrase) absent; `admins`/`admin_sessions`/`access_codes`/`trusted_devices` absent |
+| 7 | No persistent trusted-device token restores access | **PASS** | `test_deprecated_device_auth_cannot_persist`; cookie has no `Max-Age` |
+| 8 | Restart always requires unlocking again | **PASS** | Ephemeral in-memory session cleared on lock/exit; `startup_dialog` runs on every launch |
+| 9 | Folder picker selects parent folder (mocked in CI) | **PASS** | `test_startup_dialog_and_last_folder_preference` + cancel test |
+| 10 | `ND WhatsApp Gateway` folder created correctly | **PASS** | `test_vault_create_folder_encrypt_reopen_and_no_phrase_stored` |
+| 11 | Database & session encrypted at rest | **PASS** | Ciphertext check verifies plaintext markers absent from `vault.db.enc` & `wa_session.tar.enc`; backup download is not plaintext SQLite |
+| 12 | Existing V29 data migrates without loss | **PASS** | `test_safe_v29_migration_purges_old_auth_and_preserves_data` (encrypted backup created, legacy auth tables dropped, app & session preserved) |
+| 13 | Damaged/orphaned vault is never overwritten | **PASS** | `test_damaged_vault_is_never_overwritten` |
+| 14 | WhatsApp QR connection preserved (no forced reload) | **PASS (static)** / **MANUAL LIVE** | `test_whatsapp_no_aggressive_reload`; real phone scan requires authorized account |
+| 15 | WhatsApp session survives normal restart inside vault | **PASS (vault)** / **MANUAL LIVE** | Session file round-tripped through `wa_session.tar.enc`; live mobile session requires manual check |
+| 16 | Manual & API text sending | **PASS (route)** / **MANUAL LIVE** | Live send requires authenticated WhatsApp Web session |
+| 17 | Manual & API multipart attachment sending | **PASS (mocked WA)** | `test_full_unlocked_api_keys_multipart_inbox_webhooks_and_lock` (PDF `200`, duplicate prevented) |
+| 18 | API key validation & regeneration | **PASS** | Old key returns `401` immediately after regeneration |
+| 19 | Inbox & history | **PASS (DB/API)** / **MANUAL LIVE** | Real outgoing record saved in Inbox; live incoming polling requires active WhatsApp session |
+| 20 | Clean shutdown & vault lock | **PASS** | `v.lock(save=True)` removes temp runtime dir; `/api/admin/auth/lock` clears memory sessions & returns `423` on next call |
 
-## 4. Secret Redaction Check
+## 4. Honest Security & Operational Limitations
 
-- `security.redact_secrets()` verified in `test_security_helpers_and_redaction`.
-- No `.env`, `*.db`, `wa_session/`, `.device_auth.dat`, real API keys, or real access codes are committed to Git.
+- Python immutable `str`/`bytes` objects may briefly remain in process memory before garbage collection; the master key itself is stored in a mutable `bytearray` and zeroed on lock/shutdown.
+- SQLite and Chromium require working files on disk while running. A restricted temporary directory (`nd_vaultrun_*`) is used and cleaned on clean exit (plus dead-PID cleanup on next launch), but unexpected power loss or SSD wear-leveling prevents guaranteeing physical erasure.
+- Live WhatsApp QR scan, pairing code, real text/attachment sending, and GitHub Actions run status (`gh` plugin not authenticated locally) require manual verification.

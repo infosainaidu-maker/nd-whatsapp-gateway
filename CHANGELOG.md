@@ -1,5 +1,32 @@
 # Changelog
 
+## V30 (3.0.0) — 2026-12-29 — Source-Only Security & Encrypted Vault Repair
+
+### Non-Negotiable Scope
+- **V28 EXE untouched:** `exe/NDWhatsAppGateway_v28.exe` was NOT opened, modified, rebuilt, replaced, renamed, or deleted. No EXE build script was run.
+
+### Every-Launch Startup Security & Encrypted Vault (`vault_manager.py`, `app.py`, `config.py`)
+- **Native Private-Phrase Entry + Folder Picker:** Every launch opens a single masked `tkinter` password dialog (`Unlock` / `Cancel`; no create-new-phrase screen, no skip, no bypass, no remember-me), followed by the native folder picker selecting the parent folder for `ND WhatsApp Gateway`.
+- **Real Cryptography (`scrypt` + `AES-256-GCM`):** Added `cryptography>=42.0.0` in `requirements.txt`. Master key derived via `hashlib.scrypt` with unique random 32-byte salt; encrypted verification record (`verifier_b64`) prevents storing any plaintext phrase or reusable hash.
+- **Atomic Encrypted Vault Storage:** Stores `vault.db.enc`, `wa_session.tar.enc`, `artifacts.tar.enc`, and `vault_backups/*.db.enc` atomically (temp file → fsync → decrypt verification → `os.replace`). Wrong phrase or corrupted metadata fails safely without overwriting existing vault files.
+- **Restricted Temp Working Runtime & Crash Cleanup:** Working copies run inside a restricted OS temp directory (`nd_vaultrun_*`), re-encrypt cleanly on shutdown/lock, zero the in-memory `bytearray` key buffer, and clean dead-PID leftovers on subsequent launches.
+- **Non-Secret Folder Preference Only:** Saves only `last_parent_folder` in `ui_prefs.json` — never the phrase, salt, key, or hash.
+- **No Repo `data/` Creation on Import:** `config.py` no longer creates `source/data` on import; runtime paths are configured strictly after unlock.
+- **Hosted/Cloud Mode Isolation:** Cloud mode (`ND_MODE=cloud`) uses server-side `ND_DATA_DIR` + `ND_VAULT_PASSPHRASE` without opening Windows dialogs.
+
+### Removal of Legacy Auth & Trusted-Device Bypass
+- **Removed `trusted_devices`, `access_codes`, `admin_sessions`, and `admins` tables** from `database.py` (automatically dropped during V29 migration).
+- **Disabled `device_auth.py`:** No `.device_auth.dat` or `.device_seal.key` creation/restoration.
+- **Removed legacy HTTP routes** in `server.py` (all return `410 Gone`): `/api/admin/auth/access-setup`, `/setup`, `/login`, `/unlock`, `/revoke-device`, `/change-password`, `/devices*`, `/api/admin/access-codes*`, `/github/*`.
+- **Ephemeral In-Memory Sessions Only:** Session-only cookie (no `Max-Age`), cleared completely on lock/exit.
+- **Removed legacy UI forms** from `static/index.html` and `static/app.js`; added **Vault Locked** notice, **Lock & Exit Vault** button, **Encrypted Vault Status** card, **Save Encrypted Snapshot** button, and encrypted `.enc` backup download.
+
+### Safe V29 → V30 Migration
+- Added `EncryptedVault.migrate_legacy_v29()`: creates an encrypted pre-migration backup, copies SQLite DB via backup API, drops obsolete auth tables, verifies `PRAGMA integrity_check`, copies `wa_session/` and `training_logs/`, encrypts and verifies decryption of written vault blobs, and only then removes legacy plaintext files.
+
+### WhatsApp & API Continuity
+- Preserved real WhatsApp Web QR/pairing flow (no aggressive auto-reload during scan), diagnostic screenshots redirected inside unlocked temp runtime `logs/`, REST API v1 (`multipart/form-data`, `request_id`, idempotency, honest `sent_unconfirmed`), API key regeneration/revocation/connection test, Inbox, and signed Webhooks.
+
 ## V29 (2.9.0) — 2026-12-29 — Source-Only Update (V28 EXE Untouched)
 
 ### Non-Negotiable Scope

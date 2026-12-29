@@ -170,7 +170,7 @@ class WhatsAppWebService:
             "unofficial_notice": UNOFFICIAL_NOTICE,
             "events": [],
         }
-        self._add_event("info", "Gateway V29 initialized. WhatsApp session is currently disconnected.")
+        self._add_event("info", "Gateway V30 initialized. WhatsApp session is currently disconnected.")
 
     # ---------- State Helpers ----------
 
@@ -778,8 +778,9 @@ class WhatsAppWebService:
             if page is None or page.is_closed():
                 return None
             try:
-                RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
-                out = RUNTIME_DIR / name
+                out_dir = self.session_dir.parent / "logs"
+                out_dir.mkdir(parents=True, exist_ok=True)
+                out = out_dir / name
                 page.screenshot(path=str(out), timeout=5000)
                 return str(out)
             except Exception:
