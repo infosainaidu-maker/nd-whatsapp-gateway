@@ -1186,10 +1186,6 @@ class WhatsAppWebService:
                 'button[aria-label*="HD" i]',
                 'span[data-icon="hd"]',
                 'span[data-icon="media-editor-crop"]',
-                'span[data-icon="x-viewer"]',
-                'div[role="button"][aria-label="Close"]',
-                'button[aria-label="Close"]',
-                'button[aria-label="Cancel"]',
             ]
             for sel in selectors:
                 try:
@@ -1198,21 +1194,10 @@ class WhatsAppWebService:
                     for i in range(min(cnt, 4)):
                         el = loc.nth(i)
                         if el.is_visible(timeout=200):
-                            # For plain Send selectors, make sure we're NOT matching the empty chat footer mic/send
-                            # by checking that it's a Send button OR the close/toolbar exists.
-                            if "Close" in sel or "Cancel" in sel:
-                                # Close/Cancel alone can exist in sidebars; require a second preview indicator
-                                try:
-                                    box = el.bounding_box()
-                                    if box and box["x"] > 380:
-                                        return sel
-                                except Exception:
-                                    continue
-                            elif sel in ('div[aria-label*="Type a message" i][contenteditable="true"]',):
-                                # Only count if the image/doc editor close or Send button is also on the right pane
+                            if sel in ('div[aria-label*="Type a message" i][contenteditable="true"]',):
+                                # Only count if a real preview Send button or editor toolbar is visible
                                 continue
-                            else:
-                                return sel
+                            return sel
                 except Exception:
                     continue
 
@@ -1471,6 +1456,15 @@ class WhatsAppWebService:
 
                 before_cnt = count_outgoing_bubbles()
 
+                # Dismiss any previously opened PDF/media viewer modal so it cannot hijack preview detection
+                try:
+                    viewer = page.locator('button:has-text("Edit PDF"), span[data-icon="x-viewer"]')
+                    if viewer.count() > 0 and viewer.first.is_visible(timeout=300):
+                        page.keyboard.press("Escape")
+                        time.sleep(0.4)
+                except Exception:
+                    pass
+
                 # 2. Select & attach file properly
                 states["file_selected"] = True
                 attached = select_attachment_file(file_path, media_kind)
@@ -1528,8 +1522,15 @@ class WhatsAppWebService:
                         except Exception:
                             continue
 
-                # 5. Click Send ONCE (controlled retry only if preview stays open)
-                if not click_preview_send():
+                # 5. Wait briefly for Send button to be clickable, then click Send ONCE
+                send_deadline = time.monotonic() + 6.0
+                send_clicked = False
+                while time.monotonic() < send_deadline:
+                    if click_preview_send():
+                        send_clicked = True
+                        break
+                    time.sleep(0.4)
+                if not send_clicked:
                     return {
                         "ok": False,
                         "status": "failed",
