@@ -65,13 +65,35 @@ def _get_local_ip() -> str:
         return "127.0.0.1"
 
 
+def _verify_cloud_data_dir(hosted_parent: str) -> tuple[bool, str | None]:
+    """Validate hosted data directory exists, is writable, and log mount status."""
+    p = Path(hosted_parent)
+    try:
+        p.mkdir(parents=True, exist_ok=True)
+    except Exception as exc:
+        return False, f"Hosted data directory '{hosted_parent}' could not be created or accessed: {exc}"
+    if not os.access(str(p), os.W_OK):
+        return False, f"Hosted data directory '{hosted_parent}' is not writable."
+    try:
+        if hasattr(os.path, "ismount") and not os.path.ismount(str(p)) and hosted_parent == "/data":
+            print(
+                "[WARNING] '/data' does not appear to be a separate mounted disk. "
+                "Verify Render persistent disk is mounted at '/data' so encrypted vault data survives restarts."
+            )
+        else:
+            print(f"[INFO] Cloud data directory verified: {hosted_parent} (writable).")
+    except Exception:
+        pass
+    return True, None
+
+
 def _unlock_startup_vault() -> EncryptedVault | None:
     """Execute mandatory V30 startup unlock sequence before ANY service starts."""
     cleanup_stale_runtime_dirs()
 
     if OPERATING_MODE == "cloud":
         hosted_parent = os.environ.get("ND_DATA_DIR", "").strip()
-        hosted_phrase = HOSTED_VAULT_PASSPHRASE
+        hosted_phrase = os.environ.get("ND_VAULT_PASSPHRASE", "") or HOSTED_VAULT_PASSPHRASE
         missing = []
         if not hosted_parent:
             missing.append("ND_DATA_DIR")
@@ -84,8 +106,13 @@ def _unlock_startup_vault() -> EncryptedVault | None:
             if "ND_DATA_DIR" in missing:
                 print("[ERROR] Set ND_DATA_DIR (e.g. /data) in Render Dashboard -> Service -> Environment.")
             return None
+        ok_dir, dir_err = _verify_cloud_data_dir(hosted_parent)
+        if not ok_dir:
+            print(f"[ERROR] {dir_err}")
+            return None
         try:
             vault = EncryptedVault.open_or_init(hosted_parent, hosted_phrase, allow_init=True)
+            hosted_phrase = ""
             hosted_path = Path(hosted_parent)
             if (hosted_path / "nd_gateway.db").is_file() or ((hosted_path / "wa_session").is_dir() and any((hosted_path / "wa_session").iterdir())):
                 try:
@@ -94,9 +121,15 @@ def _unlock_startup_vault() -> EncryptedVault | None:
                         print(f"[INFO] Migrated legacy cloud V29 data into encrypted vault (db={mig['db_migrated']}, session_files={mig['session_files']}).")
                 except Exception as exc:
                     print(f"[WARNING] Legacy cloud V29 migration skipped safely: {exc}")
+            print(f"[INFO] Cloud encrypted vault unlocked successfully at {vault.vault_dir}.")
             return vault
+        except VaultUnlockError:
+            hosted_phrase = ""
+            print("[ERROR] Cloud vault unlock failed: ND_VAULT_PASSPHRASE does not match the existing vault. Existing vault was NOT modified or overwritten.")
+            return None
         except VaultError as exc:
-            print(f"[ERROR] Cloud vault unlock failed: {exc}")
+            hosted_phrase = ""
+            print(f"[ERROR] Cloud vault unlock failed: {exc} Existing vault was NOT modified or overwritten.")
             return None
 
     # Local Windows source mode: Step 1 -> Private Phrase Entry (masked, every launch)

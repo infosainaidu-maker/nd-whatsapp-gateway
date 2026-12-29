@@ -74,11 +74,13 @@ class GatewayContext:
         vault: Any = None,
         vault_unlocked: bool = False,
         on_lock: Any = None,
+        operating_mode: str | None = None,
     ) -> None:
         self.db = db
         self.wa = wa
         self.vault = vault
         self.vault_unlocked = bool(vault_unlocked)
+        self.operating_mode = (operating_mode or OPERATING_MODE).strip().lower()
         self.on_lock = on_lock
         self._sess_lock = threading.Lock()
         # Ephemeral in-memory sessions only — invalidated completely when process exits or locks.
@@ -105,6 +107,13 @@ class GatewayContext:
         tok_hash = hash_token(raw_token)
         with self._sess_lock:
             return self._sessions.get(tok_hash)
+
+    def delete_memory_session(self, raw_token: str | None) -> bool:
+        if not raw_token:
+            return False
+        tok_hash = hash_token(raw_token)
+        with self._sess_lock:
+            return self._sessions.pop(tok_hash, None) is not None
 
     def clear_all_memory_sessions(self) -> None:
         with self._sess_lock:
@@ -739,7 +748,8 @@ def make_handler(ctx: GatewayContext):
                         "service": APP_NAME,
                         "brand": BRAND_NAME,
                         "version": APP_VERSION,
-                        "mode": OPERATING_MODE,
+                        "mode": ctx.operating_mode,
+                        "vault_unlocked": ctx.vault_unlocked,
                         "github_required": False,
                         "uptime_seconds": int(time.monotonic() - ctx.started_at),
                         "whatsapp_status": wa_s["connection_status"],
@@ -1404,7 +1414,7 @@ def make_handler(ctx: GatewayContext):
                 )
                 return
 
-            # V30: Auth state (locked until native phrase+vault unlock; ephemeral in-memory session only)
+            # V30: Auth state (mode-aware: local native unlock vs hosted cloud sign-in; ephemeral in-memory sessions only)
             if path == "/api/admin/auth/state" and method == "GET":
                 if not ctx.vault_unlocked:
                     self._send_json(
@@ -1413,10 +1423,11 @@ def make_handler(ctx: GatewayContext):
                             "ok": True,
                             "vault_locked": True,
                             "authenticated": False,
+                            "requires_cloud_signin": False,
                             "brand": BRAND_NAME,
                             "app_name": APP_NAME,
                             "version": APP_VERSION,
-                            "mode": OPERATING_MODE,
+                            "mode": ctx.operating_mode,
                             "meta_cloud_required": False,
                         },
                     )
@@ -1424,6 +1435,44 @@ def make_handler(ctx: GatewayContext):
 
                 token = self._extract_session_token()
                 session = ctx.get_memory_session(token)
+
+                # Hosted cloud mode NEVER auto-creates an authenticated session without sign-in.
+                if ctx.operating_mode == "cloud":
+                    if not session:
+                        self._send_json(
+                            200,
+                            {
+                                "ok": True,
+                                "vault_locked": False,
+                                "authenticated": False,
+                                "requires_cloud_signin": True,
+                                "vault": ctx.get_vault_public_status(),
+                                "brand": BRAND_NAME,
+                                "app_name": APP_NAME,
+                                "version": APP_VERSION,
+                                "mode": ctx.operating_mode,
+                                "meta_cloud_required": False,
+                            },
+                        )
+                        return
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "vault_locked": False,
+                            "authenticated": True,
+                            "requires_cloud_signin": False,
+                            "admin": session,
+                            "vault": ctx.get_vault_public_status(),
+                            "brand": BRAND_NAME,
+                            "app_name": APP_NAME,
+                            "version": APP_VERSION,
+                            "mode": ctx.operating_mode,
+                            "meta_cloud_required": False,
+                        },
+                    )
+                    return
+
                 extra_headers = None
                 if not session:
                     new_tok = ctx.create_memory_session(self.headers.get("User-Agent", ""), self._client_ip())
@@ -1438,26 +1487,112 @@ def make_handler(ctx: GatewayContext):
                         "ok": True,
                         "vault_locked": False,
                         "authenticated": True,
+                        "requires_cloud_signin": False,
                         "admin": session,
                         "vault": ctx.get_vault_public_status(),
                         "brand": BRAND_NAME,
                         "app_name": APP_NAME,
                         "version": APP_VERSION,
-                        "mode": OPERATING_MODE,
+                        "mode": ctx.operating_mode,
                         "meta_cloud_required": False,
                     },
                     extra_headers=extra_headers,
                 )
                 return
 
-            if path in ("/api/admin/auth/lock", "/api/admin/auth/logout") and method == "POST":
+            # V30 Hosted Cloud Sign-In (verifies against the unlocked vault's AES-256-GCM verifier in memory)
+            if path == "/api/admin/auth/cloud-login" and method == "POST":
+                if ctx.operating_mode != "cloud":
+                    self._send_json(410, {"ok": False, "error": "cloud_only_endpoint", "message": "Use the native desktop unlock dialog in local mode."})
+                    return
+                if not ctx.vault_unlocked or ctx.vault is None or not hasattr(ctx.vault, "verify_phrase"):
+                    self._send_json(423, {"ok": False, "error": "vault_locked", "message": "Hosted vault is not unlocked. Check ND_DATA_DIR and ND_VAULT_PASSPHRASE on Render."})
+                    return
+                ip = self._client_ip()
+                allowed, _, retry_after = ctx.limiter.check(f"cloud_login:{ip}", 10)
+                if not allowed:
+                    self._send_json(
+                        429,
+                        {"ok": False, "error": "rate_limit_exceeded", "message": "Too many sign-in attempts. Retry shortly."},
+                        extra_headers={"Retry-After": str(retry_after)},
+                    )
+                    return
+                data, err = self._read_json()
+                if err or data is None:
+                    self._send_json(400, {"ok": False, "error": "invalid_json", "message": err or "Invalid request."})
+                    return
+                candidate = str(data.get("passphrase") or "")
+                if not candidate or not ctx.vault.verify_phrase(candidate):
+                    self._send_json(403, {"ok": False, "error": "invalid_passphrase", "message": "Invalid hosted vault passphrase."})
+                    return
+                new_tok = ctx.create_memory_session(self.headers.get("User-Agent", ""), ip)
+                session = ctx.get_memory_session(new_tok)
+                secure_flag = "; Secure" if self._is_https() else ""
+                cookie = f"{SESSION_COOKIE_NAME}={new_tok}; Path=/; HttpOnly; SameSite=Lax{secure_flag}"
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "vault_locked": False,
+                        "authenticated": True,
+                        "admin": session,
+                        "vault": ctx.get_vault_public_status(),
+                        "mode": ctx.operating_mode,
+                    },
+                    extra_headers={"Set-Cookie": cookie},
+                )
+                return
+
+            if path == "/api/admin/auth/logout" and method == "POST":
+                secure_flag = "; Secure" if self._is_https() else ""
+                cookie = f"{SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{secure_flag}"
+                if ctx.operating_mode == "cloud":
+                    # Cloud browser logout ends ONLY this browser's session — NEVER locks or shuts down the shared Render service!
+                    tok = self._extract_session_token()
+                    ctx.delete_memory_session(tok)
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "vault_locked": False,
+                            "authenticated": False,
+                            "requires_cloud_signin": True,
+                            "mode": ctx.operating_mode,
+                            "message": "Signed out of your browser session. Hosted gateway and WhatsApp session remain running.",
+                        },
+                        extra_headers={"Set-Cookie": cookie},
+                    )
+                    return
+                # Local desktop logout locks the local vault cleanly
+                ctx.clear_all_memory_sessions()
+                ctx.vault_unlocked = False
+                self._send_json(
+                    200,
+                    {"ok": True, "vault_locked": True, "mode": ctx.operating_mode, "message": "Vault locked and session cleared. Re-launch to unlock."},
+                    extra_headers={"Set-Cookie": cookie},
+                )
+                if callable(ctx.on_lock):
+                    threading.Thread(target=ctx.on_lock, daemon=True).start()
+                return
+
+            if path == "/api/admin/auth/lock" and method == "POST":
+                if ctx.operating_mode == "cloud":
+                    self._send_json(
+                        403,
+                        {
+                            "ok": False,
+                            "error": "cloud_lock_disabled",
+                            "message": "Cannot shut down the shared hosted Render vault from a browser session. Use Sign Out to end your session.",
+                        },
+                    )
+                    return
                 ctx.clear_all_memory_sessions()
                 ctx.vault_unlocked = False
                 secure_flag = "; Secure" if self._is_https() else ""
                 cookie = f"{SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{secure_flag}"
                 self._send_json(
                     200,
-                    {"ok": True, "vault_locked": True, "message": "Vault locked and session cleared. Re-launch to unlock."},
+                    {"ok": True, "vault_locked": True, "mode": ctx.operating_mode, "message": "Vault locked and session cleared. Re-launch to unlock."},
                     extra_headers={"Set-Cookie": cookie},
                 )
                 if callable(ctx.on_lock):

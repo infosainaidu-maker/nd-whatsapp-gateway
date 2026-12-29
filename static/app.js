@@ -6,6 +6,7 @@
 
   const state = {
     view: "dashboard",
+    mode: "local",
     admin: null,
     needsSetup: false,
     baseUrl: `${window.location.origin}/api/v1`,
@@ -198,24 +199,85 @@
   $("#modal-close").addEventListener("click", closeModal);
   $("#modal-backdrop").addEventListener("click", closeModal);
 
-  // ---- Vault Lock Gate (V30: native startup unlock only; no web setup/bypass/remember-me) ----
-  function showLocked(message) {
+  // ---- Vault Lock / Cloud Sign-In Gate (V30: mode-aware, zero bypass/remember-me) ----
+  function showLocked(message, opts = {}) {
     stopWaPoll();
     state.admin = null;
+    if (opts.mode) state.mode = opts.mode;
+    const isCloud = state.mode === "cloud";
     $("#app-shell").classList.add("hidden");
     $("#auth-screen").classList.remove("hidden");
-    document.title = "ND WhatsApp Gateway V30 | Locked";
+    const cForm = $("#cloud-login-form");
+    const cErr = $("#cloud-login-error");
+    const errEl = $("#auth-error");
+    const rBtn = $("#vault-retry-btn");
+    if (cErr) cErr.classList.add("hidden");
+    if (errEl) errEl.classList.add("hidden");
+
+    if (opts.requiresCloudSignin && isCloud) {
+      document.title = "ND WhatsApp Gateway V30 | Hosted Sign In";
+      if (cForm) cForm.classList.remove("hidden");
+      if (rBtn) rBtn.classList.add("hidden");
+      $("#auth-subtitle").textContent = message || "Sign in with the hosted vault passphrase configured for this Render deployment.";
+      return;
+    }
+
+    if (cForm) cForm.classList.add("hidden");
+    if (rBtn) rBtn.classList.remove("hidden");
+    document.title = isCloud ? "ND WhatsApp Gateway V30 | Hosted Status" : "ND WhatsApp Gateway V30 | Locked";
     const sub = $("#auth-subtitle");
     if (sub) {
-      sub.textContent = message || "Vault is locked. Launch the application and unlock using the native private-phrase dialog and folder picker.";
+      if (message) {
+        sub.textContent = message;
+      } else if (isCloud) {
+        sub.textContent = "Hosted vault is locked or not configured. Verify ND_DATA_DIR=/data and ND_VAULT_PASSPHRASE in Render Dashboard -> Service -> Environment, and confirm the persistent disk is mounted at /data.";
+      } else {
+        sub.textContent = "Vault is locked. Launch the application and unlock using the native private-phrase dialog and folder picker.";
+      }
     }
-    const errEl = $("#auth-error");
-    if (errEl) errEl.classList.add("hidden");
   }
 
   // Backward-compatible internal alias used by api() 401/423 handler
   function showAuth() {
-    showLocked("Vault is locked or session expired. Restart the application to unlock.");
+    if (state.mode === "cloud") {
+      showLocked("Your browser session ended or expired. Sign in again to access the hosted gateway.", {
+        mode: "cloud",
+        requiresCloudSignin: true,
+      });
+    } else {
+      showLocked("Vault is locked or session expired. Restart the application to unlock.", { mode: "local" });
+    }
+  }
+
+  const cloudLoginForm = $("#cloud-login-form");
+  if (cloudLoginForm) {
+    cloudLoginForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const errEl = $("#cloud-login-error");
+      const btn = $("#cloud-login-submit");
+      const input = $("#cloud-passphrase");
+      if (errEl) errEl.classList.add("hidden");
+      btn.disabled = true;
+      btn.textContent = "Verifying...";
+      try {
+        const passphrase = input.value;
+        input.value = "";
+        const r = await api("/api/admin/auth/cloud-login", { method: "POST", body: { passphrase } });
+        if (!r.ok) {
+          if (errEl) {
+            errEl.textContent = r.data.message || "Sign-in failed.";
+            errEl.classList.remove("hidden");
+          }
+          return;
+        }
+        state.mode = r.data.mode || "cloud";
+        state.admin = r.data.admin;
+        showApp();
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Sign In";
+      }
+    });
   }
 
   const retryBtn = $("#vault-retry-btn");
@@ -240,25 +302,48 @@
   });
 
   function showApp() {
-    document.title = "ND WhatsApp Gateway V30 | Naidu Digital";
+    const isCloud = state.mode === "cloud";
+    document.title = isCloud ? "ND WhatsApp Gateway V30 (Cloud) | Naidu Digital" : "ND WhatsApp Gateway V30 | Naidu Digital";
     $("#auth-screen").classList.add("hidden");
     $("#app-shell").classList.remove("hidden");
     const name = state.admin?.full_name || "Vault Owner";
     $("#user-display-name").textContent = name;
     $("#user-avatar").textContent = name.charAt(0).toUpperCase();
+    const lockBtn = $("#lock-vault-btn");
+    if (lockBtn) {
+      lockBtn.disabled = false;
+      lockBtn.textContent = isCloud ? "Sign Out" : "Lock & Exit Vault";
+      lockBtn.title = isCloud
+        ? "Sign out of this browser session without stopping the hosted Render gateway"
+        : "Encrypt vault, wipe key from memory, and exit";
+    }
     navigate(state.view || "dashboard");
   }
 
   $("#lock-vault-btn").addEventListener("click", async () => {
+    const isCloud = state.mode === "cloud";
     const btn = $("#lock-vault-btn");
     btn.disabled = true;
-    btn.textContent = "Encrypting & Locking...";
+    btn.textContent = isCloud ? "Signing Out..." : "Encrypting & Locking...";
     try {
-      await api("/api/admin/auth/lock", { method: "POST" });
+      const endpoint = isCloud ? "/api/admin/auth/logout" : "/api/admin/auth/lock";
+      await api(endpoint, { method: "POST" });
     } finally {
       state.admin = null;
-      showLocked("Vault encrypted, key cleared, and locked. Re-launch the application to unlock again.");
-      toast("Vault locked safely.", "ok");
+      if (isCloud) {
+        showLocked("Signed out of your browser session. The hosted Render gateway and WhatsApp session remain running.", {
+          mode: "cloud",
+          requiresCloudSignin: true,
+        });
+        toast("Signed out. Hosted gateway remains online.", "ok");
+      } else {
+        showLocked("Vault encrypted, key cleared, and locked. Re-launch the application to unlock again.", {
+          mode: "local",
+        });
+        toast("Vault locked safely.", "ok");
+      }
+      btn.disabled = false;
+      btn.textContent = isCloud ? "Sign Out" : "Lock & Exit Vault";
     }
   });
 
@@ -2416,8 +2501,9 @@ Create a clean, reusable backend service module (sendMessage, sendPdf, sendInvoi
           </div>
           <div id="vault-status-box" class="small muted">Loading vault metadata...</div>
           <div class="small muted">
-            Security note: The gateway starts locked on every launch. There are no trusted-device bypasses, no saved phrases, and no persistent login cookies.
-            While running, SQLite and Chromium use a restricted temporary working folder that is re-encrypted and removed on clean shutdown/lock (unexpected power loss or SSD wear-leveling cannot guarantee physical erasure).
+            ${state.mode === "cloud"
+              ? "Security note (Hosted Cloud Mode): Vault is unlocked on startup using server-side environment variables (ND_DATA_DIR and ND_VAULT_PASSPHRASE). Signing out ends only your browser session and does not shut down the shared Render service."
+              : "Security note (Local Desktop Mode): The gateway starts locked on every launch. There are no trusted-device bypasses, no saved phrases, and no persistent login cookies. While running, SQLite and Chromium use a restricted temporary working folder that is re-encrypted and removed on clean shutdown/lock (unexpected power loss or SSD wear-leveling cannot guarantee physical erasure)."}
           </div>
         </div>
       </div>
@@ -2483,16 +2569,28 @@ Create a clean, reusable backend service module (sendMessage, sendPdf, sendInvoi
     try {
       const r = await api("/api/admin/auth/state", { timeoutMs: 12000 });
       if (!r.ok) {
-        showLocked("Could not reach the gateway server. Verify it is running and retry.");
+        showLocked("Could not reach the gateway server. Check your connection or deployment logs and click Check Status.", { mode: state.mode });
         if (authErr) {
           authErr.className = "alert alert-danger";
           authErr.classList.remove("hidden");
-          authErr.textContent = r.data.message || "Could not verify vault status.";
+          authErr.textContent = r.data.message || "Could not verify gateway status.";
         }
         return;
       }
-      if (r.data.vault_locked || !r.data.authenticated) {
-        showLocked("Vault is locked. Launch the application and unlock via the native startup dialog.");
+      if (r.data.mode) state.mode = r.data.mode;
+      if (r.data.vault_locked) {
+        showLocked(null, { mode: state.mode, requiresCloudSignin: false });
+        return;
+      }
+      if (r.data.requires_cloud_signin && state.mode === "cloud") {
+        showLocked("Enter the hosted vault passphrase to sign in to this Render deployment.", {
+          mode: "cloud",
+          requiresCloudSignin: true,
+        });
+        return;
+      }
+      if (!r.data.authenticated) {
+        showLocked(null, { mode: state.mode, requiresCloudSignin: state.mode === "cloud" });
         return;
       }
       state.admin = r.data.admin;

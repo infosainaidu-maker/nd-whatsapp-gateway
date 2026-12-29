@@ -2,6 +2,18 @@
 
 ## V30 (3.0.0) — 2026-12-29 — Source-Only Security & Encrypted Vault Repair
 
+### Render / Cloud Startup & Logout Isolation Patch
+- **Fixed Shared Hosted Vault Lock/Shutdown Bug (`server.py`, `static/app.js`)**:
+  - Previously, calling `/api/admin/auth/logout` or `/api/admin/auth/lock` from a browser on Render locked `ctx.vault_unlocked = False` for everyone and triggered `_perform_shutdown()`, killing the shared Render service.
+  - Cloud mode (`operating_mode == "cloud"`) now isolates browser logout (`DELETE` only the caller's session token; hosted vault, WhatsApp session, and `/api/v1/*` stay online) and refuses browser-triggered `/api/admin/auth/lock` (`403 cloud_lock_disabled`).
+- **Added Proper Hosted Cloud Sign-In (`vault_manager.py`, `server.py`, `static/index.html`, `static/app.js`)**:
+  - Added `EncryptedVault.verify_phrase()` (temporary `scrypt` + AES-256-GCM verification; buffer zeroed, nothing stored) and rate-limited `POST /api/admin/auth/cloud-login`.
+  - Cloud mode never silently auto-creates an authenticated browser session on `/api/admin/auth/state` (including after logout).
+- **Mode-Aware Frontend & Cloud Disk Checks (`app.py`, `static/index.html`, `static/app.js`)**:
+  - Removed unconditional Windows native-dialog text from `index.html`; cloud mode shows hosted sign-in or accurate Render env guidance (`ND_DATA_DIR=/data`, `ND_VAULT_PASSPHRASE`), never Windows folder-picker instructions.
+  - Added `/data` writability & mount-point logging in `app.py` (`_verify_cloud_data_dir()`), and dynamic `os.environ.get("ND_VAULT_PASSPHRASE")` lookup.
+  - Sidebar button shows **Sign Out** in cloud mode vs **Lock & Exit Vault** in local desktop mode.
+
 ### Non-Negotiable Scope
 - **V28 EXE untouched:** `exe/NDWhatsAppGateway_v28.exe` was NOT opened, modified, rebuilt, replaced, renamed, or deleted. No EXE build script was run.
 

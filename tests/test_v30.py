@@ -452,5 +452,166 @@ class TestV30ServerAndAPI(unittest.TestCase):
         self.assertEqual(st_after, 423)
 
 
+class TestV30CloudAndRenderStartup(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.hosted_dir = pathlib.Path(self.tmp.name) / "render_data"
+        self.hosted_dir.mkdir(parents=True, exist_ok=True)
+        self.lock_calls = 0
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_render_mode_detection(self) -> None:
+        with patch.dict(os.environ, {"RENDER": "true"}, clear=False):
+            os.environ.pop("ND_MODE", None)
+            self.assertEqual(config._detect_operating_mode(), "cloud")
+
+    def test_cloud_init_reopen_wrong_secret_preserves_vault(self) -> None:
+        # First startup creates new encrypted vault (no Windows dialog called)
+        with patch.object(app_entry, "OPERATING_MODE", "cloud"), \
+             patch.object(app_entry, "prompt_private_phrase", side_effect=AssertionError("Must not open desktop dialog")), \
+             patch.object(app_entry, "pick_vault_parent_folder", side_effect=AssertionError("Must not open folder picker")), \
+             patch.dict(os.environ, {"ND_DATA_DIR": str(self.hosted_dir), "ND_VAULT_PASSPHRASE": _FAKE_PHRASE}, clear=False):
+            v1 = app_entry._unlock_startup_vault()
+            self.assertIsNotNone(v1)
+            db = database.Database(v1.db_path)
+            db.create_application("Hosted Render App")
+            db.close()
+            v1.lock(save=True)
+
+        meta_path = self.hosted_dir / vault_manager.VAULT_FOLDER_NAME / vault_manager.VAULT_META_FILE
+        meta_before = meta_path.read_bytes()
+
+        # Wrong secret fails closed and NEVER overwrites existing vault
+        with patch.object(app_entry, "OPERATING_MODE", "cloud"), \
+             patch.dict(os.environ, {"ND_DATA_DIR": str(self.hosted_dir), "ND_VAULT_PASSPHRASE": _WRONG_PHRASE}, clear=False):
+            self.assertIsNone(app_entry._unlock_startup_vault())
+        self.assertEqual(meta_path.read_bytes(), meta_before)
+
+        # Correct secret reopens existing vault intact
+        with patch.object(app_entry, "OPERATING_MODE", "cloud"), \
+             patch.dict(os.environ, {"ND_DATA_DIR": str(self.hosted_dir), "ND_VAULT_PASSPHRASE": _FAKE_PHRASE}, clear=False):
+            v2 = app_entry._unlock_startup_vault()
+            self.assertIsNotNone(v2)
+            db2 = database.Database(v2.db_path)
+            apps = db2.list_applications()
+            self.assertEqual(len(apps), 1)
+            self.assertEqual(apps[0]["name"], "Hosted Render App")
+            db2.close()
+            v2.lock(save=True)
+
+    def test_cloud_auth_signin_logout_and_lock_protection(self) -> None:
+        vault = vault_manager.EncryptedVault.open_or_init(self.hosted_dir, _FAKE_PHRASE)
+        db = database.Database(vault.db_path)
+        wa = whatsapp_service.WhatsAppWebService(
+            session_dir=vault.wa_session_dir,
+            get_setting=db.get_setting,
+            set_setting=db.set_settings,
+        )
+
+        def _fake_on_lock() -> None:
+            self.lock_calls += 1
+
+        ctx = server.GatewayContext(
+            db=db,
+            wa=wa,
+            vault=vault,
+            vault_unlocked=True,
+            on_lock=_fake_on_lock,
+            operating_mode="cloud",
+        )
+        httpd = server.create_server("127.0.0.1", 0, ctx)
+        base = f"http://127.0.0.1:{httpd.server_address[1]}"
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+        try:
+            opener_a = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(CookieJar()))
+            opener_b = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(CookieJar()))
+
+            # Health reports cloud mode + unlocked
+            st_h, h, _ = _http_json(f"{base}/api/health")
+            self.assertEqual(st_h, 200)
+            self.assertEqual(h["mode"], "cloud")
+            self.assertTrue(h["vault_unlocked"])
+
+            # Unauthenticated browser does NOT auto-authenticate in cloud mode
+            st_s0, s0, _ = _http_json(f"{base}/api/admin/auth/state", opener=opener_a)
+            self.assertEqual(st_s0, 200)
+            self.assertFalse(s0["vault_locked"])
+            self.assertFalse(s0["authenticated"])
+            self.assertTrue(s0["requires_cloud_signin"])
+            self.assertEqual(s0["mode"], "cloud")
+
+            # Wrong passphrase rejected
+            st_bad, _, _ = _http_json(
+                f"{base}/api/admin/auth/cloud-login",
+                method="POST",
+                body={"passphrase": _WRONG_PHRASE},
+                opener=opener_a,
+            )
+            self.assertEqual(st_bad, 403)
+
+            # Correct passphrase signs in browser A (session-only cookie, no Max-Age)
+            st_ok, ok_a, hdrs_a = _http_json(
+                f"{base}/api/admin/auth/cloud-login",
+                method="POST",
+                body={"passphrase": _FAKE_PHRASE},
+                opener=opener_a,
+            )
+            self.assertEqual(st_ok, 200)
+            self.assertTrue(ok_a["authenticated"])
+            cookie_a = hdrs_a.get("Set-Cookie") or hdrs_a.get("set-cookie") or ""
+            self.assertNotIn("Max-Age=", cookie_a)
+
+            # Browser B signs in separately
+            st_b, _, _ = _http_json(
+                f"{base}/api/admin/auth/cloud-login",
+                method="POST",
+                body={"passphrase": _FAKE_PHRASE},
+                opener=opener_b,
+            )
+            self.assertEqual(st_b, 200)
+
+            # Browser A tries /api/admin/auth/lock -> blocked with 403, server stays alive!
+            st_lk, lk_body, _ = _http_json(f"{base}/api/admin/auth/lock", method="POST", body={}, opener=opener_a)
+            self.assertEqual(st_lk, 403)
+            self.assertEqual(lk_body["error"], "cloud_lock_disabled")
+            self.assertTrue(ctx.vault_unlocked)
+            self.assertEqual(self.lock_calls, 0)
+
+            # Browser A logs out -> ONLY browser A session ends; shared vault & browser B stay alive!
+            st_lo, lo_body, _ = _http_json(f"{base}/api/admin/auth/logout", method="POST", body={}, opener=opener_a)
+            self.assertEqual(st_lo, 200)
+            self.assertFalse(lo_body["vault_locked"])
+            self.assertTrue(ctx.vault_unlocked)
+            self.assertEqual(self.lock_calls, 0)
+
+            # Refreshing browser A does NOT silently re-authenticate
+            st_a2, a2, _ = _http_json(f"{base}/api/admin/auth/state", opener=opener_a)
+            self.assertEqual(st_a2, 200)
+            self.assertFalse(a2["authenticated"])
+            self.assertTrue(a2["requires_cloud_signin"])
+
+            # Browser B is still authenticated
+            st_b2, b2, _ = _http_json(f"{base}/api/admin/auth/state", opener=opener_b)
+            self.assertEqual(st_b2, 200)
+            self.assertTrue(b2["authenticated"])
+        finally:
+            wa.shutdown()
+            httpd.shutdown()
+            httpd.server_close()
+            db.close()
+            vault.lock(save=True)
+
+    def test_frontend_has_no_unconditional_windows_lock_copy(self) -> None:
+        html = (ROOT / "static/index.html").read_text(encoding="utf-8")
+        js = (ROOT / "static/app.js").read_text(encoding="utf-8")
+        self.assertNotIn("native startup dialog", html.lower())
+        self.assertIn("cloud-login-form", html)
+        self.assertIn("/api/admin/auth/cloud-login", js)
+        self.assertIn("requires_cloud_signin", js)
+
+
 if __name__ == "__main__":
     unittest.main()

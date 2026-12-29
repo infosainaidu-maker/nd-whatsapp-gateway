@@ -392,6 +392,34 @@ class EncryptedVault:
             raise VaultError("Vault is locked.")
         return self._key
 
+    def verify_phrase(self, candidate_phrase: str) -> bool:
+        """Verify a candidate phrase against the vault's AES-256-GCM verifier record.
+
+        Derives a temporary key in memory, checks GCM authentication, zeros the buffer,
+        and never stores the phrase or any reusable hash.
+        """
+        if not isinstance(candidate_phrase, str) or not candidate_phrase:
+            return False
+        candidate_key: bytearray | None = None
+        try:
+            salt = base64.b64decode(self._meta["salt_b64"])
+            kdf_p = self._meta["kdf_params"]
+            verifier_blob = base64.b64decode(self._meta["verifier_b64"])
+            candidate_key = _derive_key(
+                candidate_phrase,
+                salt,
+                n=int(kdf_p["n"]),
+                r=int(kdf_p["r"]),
+                p=int(kdf_p["p"]),
+            )
+            pt = _decrypt_bytes(candidate_key, verifier_blob, b"nd-vault-verifier-v30")
+            ver_obj = json.loads(pt.decode("utf-8"))
+            return ver_obj.get("magic") == _VERIFIER_MAGIC
+        except Exception:
+            return False
+        finally:
+            _zero_bytearray(candidate_key)
+
     def _load_encrypted_payloads(self) -> None:
         key = self._require_key()
         db_enc = self.vault_dir / VAULT_DB_FILE

@@ -21,8 +21,16 @@
         </div>
       </div>
       <p id="auth-subtitle" class="muted" style="margin-bottom:20px;">
-        Vault is locked. Start the application and unlock with your private phrase in the native startup dialog.
+        Checking gateway status...
       </p>
+      <form id="cloud-login-form" class="stack-md hidden" autocomplete="off">
+        <div class="field">
+          <label for="cloud-passphrase">Hosted Vault Passphrase</label>
+          <input id="cloud-passphrase" type="password" required placeholder="Enter hosted vault passphrase" autocomplete="off" />
+        </div>
+        <div id="cloud-login-error" class="alert alert-danger hidden"></div>
+        <button id="cloud-login-submit" type="submit" class="btn btn-gold btn-block">Sign In</button>
+      </form>
       <div id="auth-error" class="alert alert-danger hidden"></div>
       <button id="vault-retry-btn" type="button" class="btn btn-navy btn-block">Check Status</button>
     </div>
