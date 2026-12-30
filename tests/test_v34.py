@@ -227,14 +227,24 @@ class V34UnitTests(unittest.TestCase):
         self.assertEqual(classify_auth_signals({"has_progress_bar": True}, qr_ever_shown=False, prev_auth_state="loading"), "loading")
         # Post-QR progress -> syncing
         self.assertEqual(classify_auth_signals({"has_progress_bar": True}, qr_ever_shown=True, prev_auth_state="authenticating"), "syncing")
-        # Sync text overrides chat DOM until finished
+        # Full-screen pre-chat startup loader stays strictly 'syncing'
         self.assertEqual(
             classify_auth_signals(
-                {"has_pane_side": True, "has_search_input": True, "chat_row_count": 3, "has_sync_text_hint": True},
+                {"has_pane_side": True, "has_search_input": True, "chat_row_count": 3, "has_full_startup_loader": True},
                 qr_ever_shown=True,
                 prev_auth_state="syncing",
             ),
             "syncing",
+        )
+        # Background progress bar / "Downloading messages" banner alongside a LIVE chat list MUST connect
+        # (fixes WhatsApp Web 2026 getting trapped in 'authenticating'/'syncing' forever!)
+        self.assertEqual(
+            classify_auth_signals(
+                {"has_pane_side": True, "has_search_input": True, "chat_row_count": 3, "has_progress_bar": True, "has_sync_text_hint": True},
+                qr_ever_shown=True,
+                prev_auth_state="syncing",
+            ),
+            "connected",
         )
         # Multiple independent language-independent landmarks (0 English text) -> connected
         self.assertEqual(
@@ -722,6 +732,27 @@ class V34TargetedRegressionTests(unittest.TestCase):
             self.assertTrue(res.get("uncertain"))
             self.assertEqual(res["status"], "timeout")
             self.assertEqual(res["delivery_stage"], "TIMEOUT")
+
+    def test_16_heal_session_recovers_stuck_authenticating_only_after_60s(self) -> None:
+        class _AliveWorker:
+            def is_alive(self) -> bool:
+                return True
+
+        with tempfile.TemporaryDirectory() as td:
+            wa = WhatsAppWebService(session_dir=pathlib.Path(td))
+            wa._worker = _AliveWorker()  # type: ignore[assignment]
+            dispatched: list[str] = []
+            wa._dispatch = lambda action, *a, **kw: dispatched.append(action) or True  # type: ignore[method-assign]
+
+            # Fresh authenticating (< 60s): MUST NOT interrupt/reload
+            wa._set_state(connection_status="authenticating", auth_state="authenticating", auth_elapsed_seconds=20)
+            wa.heal_session()
+            self.assertEqual(dispatched, [])
+
+            # Stuck authenticating (>= 60s): MUST safely reload without clearing session
+            wa._set_state(connection_status="authenticating", auth_state="authenticating", auth_elapsed_seconds=75)
+            wa.heal_session()
+            self.assertEqual(dispatched, ["heal"])
 
 
 if __name__ == "__main__":

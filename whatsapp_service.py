@@ -157,6 +157,7 @@ def classify_auth_signals(
     has_qr = bool(signals.get("has_qr_canvas"))
     has_qr_reload = bool(signals.get("has_qr_reload"))
     has_progress = bool(signals.get("has_progress_bar"))
+    has_full_startup = bool(signals.get("has_full_startup_loader"))
     has_sync_text = bool(signals.get("has_sync_text_hint"))
 
     if has_qr_reload and not has_qr:
@@ -164,11 +165,14 @@ def classify_auth_signals(
     if has_qr:
         return "qr_required"
 
-    # 2. Active post-scan synchronization remains distinct from 'connected'
-    if has_sync_text or (qr_ever_shown and has_progress):
+    # 2. Full-screen pre-chat startup loader remains strictly 'syncing'
+    if has_full_startup and qr_ever_shown:
         return "syncing"
 
     # 3. Independent functional UI evidence groups (max 1 per group; no double counting)
+    #    Evaluated BEFORE background progress bars / "Downloading messages" banners because
+    #    modern WhatsApp Web keeps background sync progress bars visible inside the live
+    #    authenticated chat interface!
     g_nav = bool(signals.get("has_pane_side") or signals.get("has_nav_sidebar"))
     g_header = int(signals.get("header_action_count") or 0) >= 2
     g_search = bool(signals.get("has_search_input"))
@@ -181,7 +185,11 @@ def classify_auth_signals(
     if groups >= 3 or (groups >= 2 and g_nav and has_substantive_content):
         return "connected"
 
-    # 4. Incomplete / transitional states — NEVER invent 'connected' from 1 selector or QR disappearance
+    # 4. Active post-scan synchronization (when chat UI is NOT yet ready)
+    if has_sync_text or (qr_ever_shown and (has_progress or has_full_startup)):
+        return "syncing"
+
+    # 5. Incomplete / transitional states — NEVER invent 'connected' from 1 selector or QR disappearance
     if prev_auth_state == "connected" and groups >= 1:
         return "authenticating"
     if qr_ever_shown and prev_auth_state in ("qr_required", "qr_scanned"):
@@ -190,7 +198,7 @@ def classify_auth_signals(
         return prev_auth_state
     if groups >= 1 and qr_ever_shown:
         return "authenticating"
-    if has_progress and not qr_ever_shown:
+    if (has_progress or has_full_startup) and not qr_ever_shown:
         return "loading"
     if prev_auth_state in ("initializing", "loading"):
         return "loading"
@@ -447,6 +455,7 @@ class WhatsAppWebService:
             "session_dir_exists": self.session_dir.exists(),
             "session_dir_writable": prof_ok,
             "session_has_data": any(self.session_dir.iterdir()) if self.session_dir.exists() else False,
+            "auth_elapsed_seconds": 0,
             "auth_signals": {},
             "unofficial_notice": UNOFFICIAL_NOTICE,
             "events": [],
@@ -772,12 +781,16 @@ class WhatsAppWebService:
         return self.get_status(include_qr=False)
 
     def heal_session(self) -> dict[str, Any]:
-        """Safely recover only an unhealthy session — NEVER reloads a healthy connected/scanning session."""
+        """Safely recover an unhealthy or stuck session without wiping saved cookies/profile."""
         with self._lock:
             worker_alive = self._worker is not None and self._worker.is_alive()
             cur = self._state.get("connection_status", "disconnected")
-        if cur in ("connected", "authenticating"):
-            self._add_event("info", f"Auto-Solver skipped reload: session is healthy ({cur}).")
+            elapsed = int(self._state.get("auth_elapsed_seconds") or 0)
+        if cur == "connected":
+            self._add_event("info", "Auto-Solver skipped reload: session is healthy (connected).")
+            return self.get_status(include_qr=True)
+        if cur == "authenticating" and worker_alive and elapsed < 60:
+            self._add_event("info", f"Auto-Solver skipped reload: fresh authentication in progress ({elapsed}s < 60s).")
             return self.get_status(include_qr=True)
         if cur == "qr_ready" and worker_alive:
             self._add_event("info", "Auto-Solver skipped reload: live QR is currently active and awaiting scan.")
@@ -785,7 +798,8 @@ class WhatsAppWebService:
         if not worker_alive:
             self._add_event("info", "Auto-Solver starting fresh session...")
             return self.connect(force_new=False)
-        self._add_event("info", "Auto-Solver refreshing unhealthy WhatsApp Web page...")
+        reason = f"stuck authenticating ({elapsed}s)" if cur == "authenticating" else f"status={cur}"
+        self._add_event("info", f"Auto-Solver safely reloading WhatsApp Web page ({reason}; session profile preserved)...")
         try:
             self._dispatch("heal", timeout=25.0)
         except Exception as exc:
@@ -1257,25 +1271,50 @@ class WhatsAppWebService:
                             'button[data-testid="refresh"]',
                             'div[data-ref] button',
                         ]);
-                        const hasPaneSide = anyVis(['#pane-side', '#side']);
+                        const hasPaneSide = anyVis([
+                            '#pane-side',
+                            '#side',
+                            '[data-testid="pane-side"]',
+                            'div[aria-label*="chat list" i]',
+                            'div[role="region"][aria-label*="chat" i]',
+                        ]);
                         const hasSearchInput = anyVis([
                             '[data-testid="chat-list-search"]',
                             '#side div[contenteditable="true"]',
                             '#side input[type="text"]',
                             'div[contenteditable="true"][data-tab="3"]',
                             'div[role="textbox"][data-tab="3"]',
+                            'input[aria-label*="search" i]',
+                            'div[role="textbox"][aria-label*="search" i]',
                         ]);
                         const hasChatListContainer = anyVis([
                             '[data-testid="chat-list"]',
                             '#pane-side [role="grid"]',
                             '#pane-side [role="list"]',
                             'div[role="grid"][aria-label*="chat" i]',
+                            '[data-testid="pane-side"] [role="grid"]',
+                            '[data-testid="pane-side"] [role="list"]',
                         ]);
-                        const chatRowCount = document.querySelectorAll('#pane-side [role="listitem"], #pane-side [role="row"], [data-testid="cell-frame-container"]').length;
-                        const headerActionCount = document.querySelectorAll('#side header button, #side header [role="button"], header [data-testid="chatlist-header"] button').length;
-                        const hasComposer = anyVis(['footer div[contenteditable="true"]', '[data-testid="conversation-compose-box-input"]']);
-                        const hasNavSidebar = anyVis(['header nav', 'div[role="navigation"]', '[data-testid="navbar"]', 'span[data-icon="chats-filled"]', 'span[data-icon="chat"]', 'span[data-icon="new-chat-outline"]']);
-                        const hasProgressBar = anyVis(['[data-testid="startup"]', 'progress', '[role="progressbar"]']);
+                        const leftHalfCount = (sel) => {
+                            let n = 0;
+                            for (const el of document.querySelectorAll(sel)) {
+                                const r = el.getBoundingClientRect();
+                                if (r.width > 0 && r.height > 0 && r.left < window.innerWidth * 0.45) n += 1;
+                            }
+                            return n;
+                        };
+                        const chatRowCount = Math.max(
+                            document.querySelectorAll('#pane-side [role="listitem"], #pane-side [role="row"], [data-testid="cell-frame-container"]').length,
+                            leftHalfCount('[role="listitem"], [role="row"]')
+                        );
+                        const headerActionCount = Math.max(
+                            document.querySelectorAll('#side header button, #side header [role="button"], header [data-testid="chatlist-header"] button').length,
+                            leftHalfCount('header button, header [role="button"]')
+                        );
+                        const hasComposer = anyVis(['footer div[contenteditable="true"]', '[data-testid="conversation-compose-box-input"]', 'footer [role="textbox"]']);
+                        const hasNavSidebar = anyVis(['header nav', 'div[role="navigation"]', '[data-testid="navbar"]', 'span[data-icon="chats-filled"]', 'span[data-icon="chat"]', 'span[data-icon="new-chat-outline"]', 'button[aria-label*="Chats" i]', 'button[aria-label*="New chat" i]']);
+                        const hasFullStartupLoader = anyVis(['[data-testid="startup"]']);
+                        const hasProgressBar = anyVis(['progress', '[role="progressbar"]']);
 
                         const bodyText = (document.body && document.body.innerText) || '';
                         const hasSearchHint = bodyText.includes('Search or start a new chat');
@@ -1306,6 +1345,7 @@ class WhatsAppWebService:
                             header_action_count: Math.min(headerActionCount, 50),
                             has_composer: Boolean(hasComposer),
                             has_nav_sidebar: Boolean(hasNavSidebar),
+                            has_full_startup_loader: Boolean(hasFullStartupLoader),
                             has_progress_bar: Boolean(hasProgressBar),
                             has_search_text_hint: Boolean(hasSearchHint),
                             has_sync_text_hint: Boolean(hasSyncHint),
@@ -1518,10 +1558,43 @@ class WhatsAppWebService:
                     if auth_sync_started_at is None:
                         auth_sync_started_at = now_m
                         auth_sync_warned = False
+                    elapsed_s = int(now_m - auth_sync_started_at)
                     # If qr_scanned persists beyond 1 tick, escalate state label to authenticating unless syncing
                     effective_auth = detected_auth
                     if detected_auth == "qr_scanned" and prev_auth == "qr_scanned":
                         effective_auth = "authenticating"
+
+                    # Bounded timeout escape hatch: never trap UI in 'authenticating' forever!
+                    stuck_limit = 180 if sigs.get("has_full_startup_loader") else 120
+                    if elapsed_s >= stuck_limit:
+                        sig_summary = (
+                            f"nav={bool(sigs.get('has_pane_side') or sigs.get('has_nav_sidebar'))}, "
+                            f"search={bool(sigs.get('has_search_input'))}, "
+                            f"rows={int(sigs.get('chat_row_count') or 0)}, "
+                            f"startup={bool(sigs.get('has_full_startup_loader'))}, "
+                            f"progress={bool(sigs.get('has_progress_bar'))}"
+                        )
+                        err_msg = (
+                            f"WhatsApp Web stayed in '{effective_auth}' for {elapsed_s}s without completing chat login "
+                            f"({sig_summary}). Open Live Preview to see the exact browser screen, or click Auto-Solve / Heal "
+                            f"(session profile preserved)."
+                        )
+                        self._set_state(
+                            connection_status="error",
+                            auth_state="unknown",
+                            session_status="pending_qr",
+                            reconnection_status="failed",
+                            auth_elapsed_seconds=elapsed_s,
+                            auth_signals=sigs,
+                            last_error=err_msg,
+                            last_error_category="auth_stuck_timeout",
+                            last_error_retryable=True,
+                        )
+                        self._add_event("error", err_msg)
+                        auth_sync_started_at = None
+                        auth_sync_warned = False
+                        return
+
                     with self._lock:
                         was_auth = self._state["auth_state"] == effective_auth
                     self._set_state(
@@ -1530,6 +1603,7 @@ class WhatsAppWebService:
                         session_status="pending_qr",
                         reconnection_status="attempting",
                         qr_data_url=None,
+                        auth_elapsed_seconds=elapsed_s,
                         auth_signals=sigs,
                         last_error=None,
                     )
@@ -1540,11 +1614,17 @@ class WhatsAppWebService:
                             "syncing": "Browser authenticated! WhatsApp Web is syncing chats (waiting for chat list readiness)...",
                         }
                         self._add_event("info", msg_map.get(effective_auth, "Authenticating WhatsApp Web session..."))
-                    elif (now_m - auth_sync_started_at) > 90.0 and not auth_sync_warned:
+                    elif elapsed_s >= 60 and not auth_sync_warned:
                         auth_sync_warned = True
                         self._add_event(
                             "warning",
-                            "Authentication sync is taking longer than 90s. Keeping session alive — click Manual Reconnect only if stuck.",
+                            f"Authentication/sync has taken {elapsed_s}s "
+                            f"(nav={bool(sigs.get('has_pane_side') or sigs.get('has_nav_sidebar'))}, "
+                            f"search={bool(sigs.get('has_search_input'))}, "
+                            f"rows={int(sigs.get('chat_row_count') or 0)}, "
+                            f"startup={bool(sigs.get('has_full_startup_loader'))}, "
+                            f"progress={bool(sigs.get('has_progress_bar'))}). "
+                            f"Click Live Preview to inspect or Auto-Solve / Heal to reload safely.",
                         )
                     return
                 auth_sync_started_at = None

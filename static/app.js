@@ -917,6 +917,7 @@
         whatsapp_load_timeout: "Timed out loading web.whatsapp.com. Check network speed/RAM and retry.",
         navigation_failed: "Check outbound internet access to web.whatsapp.com and click Connect WhatsApp.",
         browser_closed: "The browser exited unexpectedly. Click Connect WhatsApp to relaunch.",
+        auth_stuck_timeout: "Authentication timed out without loading chats. Click Live Browser Preview to inspect, then click Auto-Solve / Heal (keeps saved session).",
         session_error: "Check Session Event Log and retry if needed.",
       };
       errEl.innerHTML = `
@@ -973,10 +974,23 @@
         reconnecting: "Re-verifying WhatsApp Web session without deleting profile...",
       };
       const label = msgMap[authSt] || msgMap[st] || "Waiting for live WhatsApp Web browser state...";
+      const elapsed = Number(wa.auth_elapsed_seconds || 0);
+      const sigs = wa.auth_signals || {};
+      const sigParts = [
+        `nav:${sigs.has_pane_side || sigs.has_nav_sidebar ? "yes" : "no"}`,
+        `header:${Number(sigs.header_action_count || 0)}`,
+        `search:${sigs.has_search_input ? "yes" : "no"}`,
+        `chats:${Number(sigs.chat_row_count || 0)}`,
+        `startup:${sigs.has_full_startup_loader ? "yes" : "no"}`,
+        `progress:${sigs.has_progress_bar ? "yes" : "no"}`,
+      ].join(" • ");
+      const showHelp = elapsed >= 30 || ["qr_scanned", "authenticating", "syncing"].includes(authSt);
       stage.innerHTML = `
-        <div class="pill pill-warn">${esc(authSt.replace(/_/g, " ").toUpperCase())}</div>
+        <div class="pill pill-warn">${esc(authSt.replace(/_/g, " ").toUpperCase())}${elapsed > 0 ? ` (${elapsed}s)` : ""}</div>
         <div style="font-weight:600; color:var(--navy-900);">${esc(label)}</div>
         <div class="muted small">Fetching authentic state directly from web.whatsapp.com. State updates automatically without stale overwrites.</div>
+        ${showHelp ? `<div class="small mono muted" style="margin-top:6px;">${esc(sigParts)}</div>` : ""}
+        ${elapsed >= 45 ? `<div class="small" style="margin-top:6px; color:var(--warn, #9a6700);">Taking longer than usual — click <strong>View Live Preview</strong> to inspect the browser screen, or <strong>Auto-Solve / Heal</strong> to safely reload after 60s.</div>` : ""}
       `;
     } else if (authSt === "logged_out") {
       stage.innerHTML = `
@@ -1014,7 +1028,8 @@
 
     const connectBtn = $("#btn-wa-connect");
     if (connectBtn) {
-      connectBtn.disabled = Boolean(wa.connect_in_flight) || [
+      const stuckAuth = st === "authenticating" && Number(wa.auth_elapsed_seconds || 0) >= 90;
+      connectBtn.disabled = Boolean(wa.connect_in_flight) || (!stuckAuth && [
         "connected",
         "starting",
         "launching",
@@ -1024,7 +1039,7 @@
         "pairing_ready",
         "authenticating",
         "reconnecting",
-      ].includes(st);
+      ].includes(st));
     }
     $("#btn-wa-disconnect").disabled = st === "disconnected" || st === "idle";
   }
