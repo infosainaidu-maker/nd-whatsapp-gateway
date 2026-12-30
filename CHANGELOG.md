@@ -1,5 +1,25 @@
 # Changelog
 
+## V32 (3.2.0) — 2026-12-30 — Deep Root Cause Investigation & Complete Repair (Source-Only)
+
+### Non-Negotiable Scope
+- **V28 EXE untouched:** `exe/NDWhatsAppGateway_v28.exe` was NOT modified, rebuilt, replaced, renamed, or deleted.
+
+### Immediate Crash-Safe Cloud Session Durability (`vault_manager.py`, `server.py`)
+- **Fixed Snapshot-Window Session Loss:** In V31, new cloud sessions and revocations waited up to 600s for the periodic snapshot. Added `EncryptedVault.save_encrypted_db()` (atomic online SQLite backup → AES-256-GCM encrypt → verify → `os.replace`) and invoked it **immediately** in cloud mode on `cloud-login`, `logout`, `clear_all_memory_sessions()`, and API key create/regenerate/revoke.
+
+### Playwright & Docker Upgrade + CI Verification (`Dockerfile`, `requirements.txt`, `.github/workflows/ci.yml`)
+- Upgraded **both** `requirements.txt` (`playwright==1.66.1`) and `Dockerfile` (`mcr.microsoft.com/playwright/python:v1.66.1-noble`) together so Python package and Linux Chromium revision match identically (replacing Oct 2024 `v1.48.0`).
+- Added a CI check asserting exact Playwright/Dockerfile version alignment.
+- Added a `docker-browser-check` GitHub Actions job that builds the Docker image and launches Chromium inside the container.
+
+### 10-Stage Real Browser Diagnostic System & Safe Recovery (`whatsapp_service.py`, `server.py`, `static/app.js`)
+- Implemented stages **A–J** (`A_playwright_package`, `B_browser_executable`, `C_browser_dependencies`, `D_browser_launch`, `E_browser_context`, `F_profile_writable`, `G_external_network`, `H_whatsapp_navigation`, `I_whatsapp_app_loaded`, `J_whatsapp_auth_or_qr`) exposed via `GET /api/diagnostics` (optional `?probe=1` runs DNS/TCP:443 check to `web.whatsapp.com`).
+- Added `available_ram_mb` (Linux `/proc/meminfo`), `free_disk_mb`, and `resource_warnings` (<300 MB RAM / <200 MB disk).
+- **Fixed `heal_session()` Auto-Solver:** Refuses to reload healthy `connected`, `authenticating`, or active `qr_ready` sessions.
+- Added pre-navigation DNS/TCP:443 check with clean `network_unavailable` and `whatsapp_load_timeout` error categories.
+- Updated frontend error guidance for `browser_launch_failed`, `missing_browser_deps`, `network_unavailable`, and `whatsapp_load_timeout`.
+
 ## V31 (3.1.0) — 2026-12-30 — Complete Master Repair & Reliability Upgrade (Source-Only)
 
 ### Non-Negotiable Scope

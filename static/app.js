@@ -18,7 +18,7 @@
   };
 
   const VIEW_META = {
-    dashboard: { title: "Dashboard", subtitle: "Live status, API metrics, and gateway health (V31)" },
+    dashboard: { title: "Dashboard", subtitle: "Live status, API metrics, and gateway health (V32)" },
     connection: { title: "WhatsApp Connection", subtitle: "Authorized QR-based WhatsApp Web session manager" },
     keys: { title: "API Key Management", subtitle: "Generate, regenerate, test, close, and revoke independent API keys" },
     applications: { title: "Applications", subtitle: "Create, edit, disable, or delete external projects like Naidu Nexus" },
@@ -238,7 +238,7 @@
     if (errEl) errEl.classList.add("hidden");
 
     if (opts.requiresCloudSignin && isCloud) {
-      document.title = "ND WhatsApp Gateway V31 | Hosted Sign In";
+      document.title = "ND WhatsApp Gateway V32 | Hosted Sign In";
       if (cForm) cForm.classList.remove("hidden");
       if (rBtn) rBtn.classList.add("hidden");
       $("#auth-subtitle").textContent = message || "Sign in with the hosted vault passphrase configured for this Render deployment.";
@@ -247,7 +247,7 @@
 
     if (cForm) cForm.classList.add("hidden");
     if (rBtn) rBtn.classList.remove("hidden");
-    document.title = isCloud ? "ND WhatsApp Gateway V31 | Hosted Status" : "ND WhatsApp Gateway V31 | Locked";
+    document.title = isCloud ? "ND WhatsApp Gateway V32 | Hosted Status" : "ND WhatsApp Gateway V32 | Locked";
     const sub = $("#auth-subtitle");
     if (sub) {
       if (message) {
@@ -330,7 +330,7 @@
 
   function showApp() {
     const isCloud = state.mode === "cloud";
-    document.title = isCloud ? "ND WhatsApp Gateway V31 (Cloud) | Naidu Digital" : "ND WhatsApp Gateway V31 | Naidu Digital";
+    document.title = isCloud ? "ND WhatsApp Gateway V32 (Cloud) | Naidu Digital" : "ND WhatsApp Gateway V32 | Naidu Digital";
     $("#auth-screen").classList.add("hidden");
     $("#app-shell").classList.remove("hidden");
     const name = state.admin?.full_name || "Vault Owner";
@@ -835,9 +835,13 @@
       const retryable = wa.last_error_retryable !== false;
       const actionMap = {
         browser_missing: "Install Playwright Chromium (or Chrome/Edge) on the host, then restart.",
+        browser_launch_failed: "Chromium failed to start. Check server RAM (>=512MB) and logs, then retry.",
+        missing_browser_deps: "Linux browser shared libraries are missing in the container image.",
         profile_locked: "Wait a moment for the previous browser process to exit, then click Connect.",
         profile_not_writable: "Check write permissions and persistent disk mount at /data.",
         launch_failed: "Check server memory/logs and click Connect WhatsApp to retry.",
+        network_unavailable: "Outbound DNS/TCP:443 to web.whatsapp.com failed. Check server internet access.",
+        whatsapp_load_timeout: "Timed out loading web.whatsapp.com. Check network speed/RAM and retry.",
         navigation_failed: "Check outbound internet access to web.whatsapp.com and click Connect WhatsApp.",
         browser_closed: "The browser exited unexpectedly. Click Connect WhatsApp to relaunch.",
         session_error: "Check Session Event Log and retry if needed.",
@@ -2561,7 +2565,7 @@ Create a clean, reusable backend service module (sendMessage, sendPdf, sendInvoi
         <div class="card card-cream stack-sm">
           <div class="row-between">
             <div>
-              <div class="card-title">Encrypted Vault Status (V31)</div>
+              <div class="card-title">Encrypted Vault Status (V32)</div>
               <div class="small muted">All data lives inside your selected <strong>ND WhatsApp Gateway</strong> folder encrypted with <strong>AES-256-GCM + scrypt</strong>.</div>
             </div>
             <button type="button" id="vault-save-now-btn" class="btn btn-navy btn-sm">Save Encrypted Snapshot</button>

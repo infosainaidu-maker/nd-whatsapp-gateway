@@ -57,7 +57,8 @@ from security import (
 )
 from whatsapp_service import WhatsAppWebService
 
-# V30: Ephemeral in-memory session cookie only (no Max-Age, no trusted-device cookies).
+# V32: Local desktop uses ephemeral in-memory session-only cookie;
+# hosted cloud mode uses SHA-256 hashed, expiring, immediately-persisted revocable cookie.
 SESSION_COOKIE_NAME = "nd_wa_session"
 
 mimetypes.add_type("text/javascript", ".js")
@@ -90,13 +91,25 @@ class GatewayContext:
         self.started_at = time.monotonic()
         self.started_at_iso = utc_now_iso()
 
+    def _persist_cloud_db(self) -> None:
+        """Immediately flush encrypted SQLite DB on critical cloud auth/key mutations."""
+        if self.operating_mode != "cloud" or not self.vault_unlocked or self.vault is None:
+            return
+        fn = getattr(self.vault, "save_encrypted_db", None) or getattr(self.vault, "save_encrypted", None)
+        if callable(fn):
+            try:
+                fn()
+            except Exception as exc:
+                print(f"[WARNING] Immediate cloud DB vault persistence warning: {redact_secrets(str(exc))}")
+
     def create_memory_session(self, user_agent: str = "", ip: str = "") -> str:
         raw_tok, tok_hash = generate_session_token()
         if self.operating_mode == "cloud":
-            # Persist SHA-256 hashed, expiring, revocable session inside encrypted vault DB
+            # Persist SHA-256 hashed, expiring, revocable session inside encrypted vault DB immediately
             rec = self.db.create_cloud_session(tok_hash, ttl_hours=CLOUD_SESSION_TTL_HOURS, ip_address=ip, user_agent=user_agent)
             with self._sess_lock:
                 self._sessions[tok_hash] = rec
+            self._persist_cloud_db()
             return raw_tok
         with self._sess_lock:
             self._sessions[tok_hash] = {
@@ -134,7 +147,10 @@ class GatewayContext:
         with self._sess_lock:
             removed = self._sessions.pop(tok_hash, None) is not None
         if self.operating_mode == "cloud":
-            removed = self.db.delete_cloud_session(tok_hash) or removed
+            db_removed = self.db.delete_cloud_session(tok_hash)
+            removed = db_removed or removed
+            if db_removed:
+                self._persist_cloud_db()
         return removed
 
     def clear_all_memory_sessions(self) -> None:
@@ -143,6 +159,7 @@ class GatewayContext:
         if self.operating_mode == "cloud":
             try:
                 self.db.delete_all_cloud_sessions()
+                self._persist_cloud_db()
             except Exception:
                 pass
 
@@ -787,7 +804,8 @@ def make_handler(ctx: GatewayContext):
                 return
 
             if path in ("/api/diagnostics", "/api/health/diagnostics") and method == "GET":
-                wa_diag = ctx.wa.get_diagnostics() if hasattr(ctx.wa, "get_diagnostics") else {}
+                do_probe = (query.get("probe") or ["0"])[0] in ("1", "true", "yes")
+                wa_diag = ctx.wa.get_diagnostics(probe_network=do_probe) if hasattr(ctx.wa, "get_diagnostics") else {}
                 v_stat = ctx.get_vault_public_status()
                 self._send_json(
                     200,
@@ -1861,6 +1879,7 @@ def make_handler(ctx: GatewayContext):
                     return
                 full_key, key_hash, key_prefix, last4 = generate_api_key()
                 rec = ctx.db.create_api_key(app_id=app_id, name=name, key_prefix=key_prefix, key_last4=last4, key_hash=key_hash)
+                ctx._persist_cloud_db()
                 self._send_json(
                     201,
                     {
@@ -1880,6 +1899,7 @@ def make_handler(ctx: GatewayContext):
                 if not rec:
                     self._send_json(404, {"ok": False, "error": "not_found", "message": "API key not found."})
                     return
+                ctx._persist_cloud_db()
                 self._send_json(
                     200,
                     {
@@ -1895,6 +1915,8 @@ def make_handler(ctx: GatewayContext):
             m_revoke = re.match(r"^/api/admin/keys/([^/]+)/revoke$", path)
             if m_revoke and method == "POST":
                 ok = ctx.db.revoke_api_key(m_revoke.group(1))
+                if ok:
+                    ctx._persist_cloud_db()
                 self._send_json(200 if ok else 404, {"ok": ok, "message": "API key closed/revoked." if ok else "Key not found or already closed."})
                 return
 
@@ -2549,7 +2571,7 @@ def make_handler(ctx: GatewayContext):
                     return
                 eid = ctx.dispatch_webhook_event(
                     "automation.event",
-                    {"type": "webhook_test", "webhook_id": wh["id"], "message": "Test event from ND WhatsApp Gateway V31"},
+                    {"type": "webhook_test", "webhook_id": wh["id"], "message": "Test event from ND WhatsApp Gateway V32"},
                 )
                 self._send_json(200, {"ok": True, "event_id": eid, "message": "Test webhook event dispatched asynchronously."})
                 return

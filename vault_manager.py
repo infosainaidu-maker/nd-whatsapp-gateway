@@ -375,7 +375,7 @@ class EncryptedVault:
         verifier_blob = _encrypt_bytes(key, verifier_plain, b"nd-vault-verifier-v30")
         meta = {
             "version": 1,
-            "app_version": "3.0.0",
+            "app_version": "3.2.0",
             "cipher": "AES-256-GCM",
             "kdf": "scrypt",
             "kdf_params": {"n": _SCRYPT_N, "r": _SCRYPT_R, "p": _SCRYPT_P, "dklen": _SCRYPT_DKLEN},
@@ -472,6 +472,21 @@ class EncryptedVault:
         if check != plaintext:
             raise VaultCorruptedError("Encrypted write verification failed.")
         _atomic_write_bytes(target, blob)
+
+    def save_encrypted_db(self) -> dict[str, Any]:
+        """Fast, atomic, crash-safe encryption of ONLY the SQLite DB (safe during active writes).
+
+        Used in cloud mode to persist critical auth changes (cloud sign-in, logout/revocation,
+        API keys) immediately without re-tarring the entire WhatsApp browser profile.
+        """
+        with self._lock:
+            self._require_key()
+            db_bytes = self._checkpoint_sqlite_bytes()
+            if db_bytes is None:
+                return {"saved_files": [], "saved_at": self.last_saved_at}
+            self._write_verified_enc(self.vault_dir / VAULT_DB_FILE, db_bytes, b"nd-vault-db-v30")
+            self.last_saved_at = _utc_now_iso()
+            return {"saved_files": [VAULT_DB_FILE], "saved_at": self.last_saved_at}
 
     def save_encrypted(self) -> dict[str, Any]:
         """Atomically encrypt SQLite DB, WhatsApp session, and artifacts into the vault."""

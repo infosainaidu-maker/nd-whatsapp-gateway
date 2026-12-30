@@ -32,7 +32,7 @@ def _read_version() -> str:
             text = (base / "VERSION").read_text(encoding="utf-8", errors="ignore").strip()
             if text:
                 return text.split()[0]
-    return "3.1.0"
+    return "3.2.0"
 
 
 APP_VERSION = _read_version()

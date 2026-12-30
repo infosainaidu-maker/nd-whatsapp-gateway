@@ -119,6 +119,49 @@ def _free_disk_mb(path: Path) -> int | None:
         return None
 
 
+def _available_ram_mb() -> int | None:
+    """Return available system RAM in MB on Linux (/proc/meminfo), or None elsewhere."""
+    try:
+        meminfo = Path("/proc/meminfo")
+        if not meminfo.is_file():
+            return None
+        for line in meminfo.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.startswith("MemAvailable:"):
+                kb = int(line.split()[1])
+                return kb // 1024
+    except Exception:
+        pass
+    return None
+
+
+def _probe_whatsapp_network(timeout_sec: float = 4.0) -> tuple[bool, str, str]:
+    """Check DNS + TCP:443 reachability to web.whatsapp.com (no credentials/cookies sent)."""
+    import socket
+    try:
+        socket.getaddrinfo("web.whatsapp.com", 443, type=socket.SOCK_STREAM)
+    except Exception as exc:
+        return False, "dns_failed", redact_secrets(f"DNS lookup for web.whatsapp.com failed: {exc}")
+    try:
+        with socket.create_connection(("web.whatsapp.com", 443), timeout=timeout_sec):
+            return True, "none", "DNS and TCP/443 reachable to web.whatsapp.com."
+    except Exception as exc:
+        return False, "network_unavailable", redact_secrets(f"TCP/443 connection to web.whatsapp.com failed: {exc}")
+
+
+_DIAG_STAGE_KEYS = (
+    "A_playwright_package",
+    "B_browser_executable",
+    "C_browser_dependencies",
+    "D_browser_launch",
+    "E_browser_context",
+    "F_profile_writable",
+    "G_external_network",
+    "H_whatsapp_navigation",
+    "I_whatsapp_app_loaded",
+    "J_whatsapp_auth_or_qr",
+)
+
+
 def detect_available_browser() -> dict[str, Any]:
     """Detect whether Playwright and a real Chrome/Edge/Chromium executable binary exist."""
     playwright_ok = False
@@ -208,6 +251,32 @@ class WhatsAppWebService:
         self._worker: threading.Thread | None = None
 
         self._env_info = detect_available_browser()
+        self._diag_stages: dict[str, dict[str, Any]] = {
+            k: {"state": "pending", "timestamp": None, "error_category": "none", "retryable": True, "message": "Not yet checked."}
+            for k in _DIAG_STAGE_KEYS
+        }
+        self._set_stage(
+            "A_playwright_package",
+            "ok" if self._env_info["playwright_installed"] else "failed",
+            "none" if self._env_info["playwright_installed"] else "playwright_missing",
+            False,
+            "Playwright package available." if self._env_info["playwright_installed"] else (self._env_info.get("playwright_error") or "Playwright package not installed."),
+        )
+        self._set_stage(
+            "B_browser_executable",
+            "ok" if self._env_info["browsers"] else "failed",
+            "none" if self._env_info["browsers"] else "browser_missing",
+            False,
+            f"Found {len(self._env_info['browsers'])} browser executable(s)." if self._env_info["browsers"] else "No Chrome/Edge/Chromium executable binary found.",
+        )
+        prof_ok = self.session_dir.exists() and os.access(str(self.session_dir), os.W_OK)
+        self._set_stage(
+            "F_profile_writable",
+            "ok" if prof_ok else "failed",
+            "none" if prof_ok else "profile_not_writable",
+            False,
+            "Persistent profile directory is writable." if prof_ok else "Persistent profile directory is not writable.",
+        )
         self._state: dict[str, Any] = {
             "connection_status": "disconnected",  # disconnected | starting | browser_ready | loading_whatsapp | qr_ready | pairing_ready | authenticating | connected | reconnecting | session_expired | error
             "session_status": "inactive",         # inactive | pending_qr | pending_pairing | active | expired | logged_out | error
@@ -230,12 +299,22 @@ class WhatsAppWebService:
             "available_browsers": self._env_info["browsers"],
             "playwright_installed": self._env_info["playwright_installed"],
             "session_dir_exists": self.session_dir.exists(),
-            "session_dir_writable": os.access(str(self.session_dir), os.W_OK),
+            "session_dir_writable": prof_ok,
             "session_has_data": any(self.session_dir.iterdir()) if self.session_dir.exists() else False,
             "unofficial_notice": UNOFFICIAL_NOTICE,
             "events": [],
         }
-        self._add_event("info", "Gateway V31 initialized. WhatsApp session is currently disconnected.")
+        self._add_event("info", "Gateway V32 initialized. WhatsApp session is currently disconnected.")
+
+    def _set_stage(self, stage: str, state: str, error_category: str = "none", retryable: bool = True, message: str = "") -> None:
+        with self._lock:
+            self._diag_stages[stage] = {
+                "state": state,
+                "timestamp": _utc_now(),
+                "error_category": error_category,
+                "retryable": bool(retryable),
+                "message": redact_secrets(message)[:240],
+            }
 
     # ---------- State Helpers ----------
 
@@ -275,10 +354,21 @@ class WhatsAppWebService:
                 snap["qr_data_url"] = None
             return snap
 
-    def get_diagnostics(self) -> dict[str, Any]:
-        """Return strictly non-secret operational diagnostics for health & troubleshooting."""
+    def get_diagnostics(self, probe_network: bool = False) -> dict[str, Any]:
+        """Return strictly non-secret 10-stage operational diagnostics (no cookies/QR/profile/secrets)."""
+        if probe_network:
+            net_ok, net_cat, net_msg = _probe_whatsapp_network(timeout_sec=4.0)
+            self._set_stage("G_external_network", "ok" if net_ok else "failed", net_cat, True, net_msg)
+        ram_mb = _available_ram_mb()
+        disk_mb = _free_disk_mb(self.session_dir)
+        warnings: list[str] = []
+        if ram_mb is not None and ram_mb < 300:
+            warnings.append(f"Low available RAM ({ram_mb} MB). Persistent Chromium typically needs >=512 MB total RAM.")
+        if disk_mb is not None and disk_mb < 200:
+            warnings.append(f"Low free disk space ({disk_mb} MB).")
         with self._lock:
             worker_alive = bool(self._worker is not None and self._worker.is_alive())
+            stages_copy = {k: dict(v) for k, v in self._diag_stages.items()}
             return {
                 "browser_engine_ready": bool(self._state.get("browser_engine_ready")),
                 "playwright_installed": bool(self._state.get("playwright_installed")),
@@ -291,9 +381,12 @@ class WhatsAppWebService:
                 "connect_in_flight": bool(self._connect_inflight),
                 "connect_attempts": int(self._state.get("connect_attempts") or 0),
                 "session_dir_writable": os.access(str(self.session_dir), os.W_OK) if self.session_dir.exists() else False,
-                "free_disk_mb": _free_disk_mb(self.session_dir),
+                "free_disk_mb": disk_mb,
+                "available_ram_mb": ram_mb,
+                "resource_warnings": warnings,
                 "last_error_category": self._state.get("last_error_category", "none"),
                 "last_error_retryable": bool(self._state.get("last_error_retryable", False)),
+                "stages": stages_copy,
             }
 
     def is_connected(self) -> bool:
@@ -477,17 +570,24 @@ class WhatsAppWebService:
         return self.get_status(include_qr=False)
 
     def heal_session(self) -> dict[str, Any]:
-        """Reload/recover the active WhatsApp Web session and return flat status dict."""
+        """Safely recover only an unhealthy session — NEVER reloads a healthy connected/scanning session."""
         with self._lock:
             worker_alive = self._worker is not None and self._worker.is_alive()
+            cur = self._state.get("connection_status", "disconnected")
+        if cur in ("connected", "authenticating"):
+            self._add_event("info", f"Auto-Solver skipped reload: session is healthy ({cur}).")
+            return self.get_status(include_qr=True)
+        if cur == "qr_ready" and worker_alive:
+            self._add_event("info", "Auto-Solver skipped reload: live QR is currently active and awaiting scan.")
+            return self.get_status(include_qr=True)
         if not worker_alive:
             self._add_event("info", "Auto-Solver starting fresh session...")
             return self.connect(force_new=False)
-        self._add_event("info", "Auto-Solver refreshing live WhatsApp Web page...")
+        self._add_event("info", "Auto-Solver refreshing unhealthy WhatsApp Web page...")
         try:
             self._dispatch("heal", timeout=25.0)
         except Exception as exc:
-            self._add_event("warning", f"Auto-Solver recovery warning: {exc}")
+            self._add_event("warning", f"Auto-Solver recovery warning: {redact_secrets(str(exc))}")
             return self.connect(force_new=False)
         return self.get_status(include_qr=True)
 
@@ -810,18 +910,25 @@ class WhatsAppWebService:
 
                 context = pw.chromium.launch_persistent_context(**launch_kwargs)
                 page = context.pages[0] if context.pages else context.new_page()
+                self._set_stage("C_browser_dependencies", "ok", "none", False, "Browser runtime dependencies loaded.")
+                self._set_stage("D_browser_launch", "ok", "none", False, f"Launched {channel or 'chromium'} successfully.")
+                self._set_stage("E_browser_context", "ok", "none", False, "Persistent browser context opened.")
             except Exception as launch_exc:
                 # Guarantee zero orphaned partial browser/playwright resources on launch failure
                 close_browser()
                 err_msg = redact_secrets(f"Browser failed to launch: {launch_exc}")
+                is_dep = any(k in err_msg.lower() for k in ("shared library", "libnss", "libgbm", "libatk", "error while loading"))
+                self._set_stage("C_browser_dependencies", "failed" if is_dep else "unknown", "missing_browser_deps" if is_dep else "launch_failed", not is_dep, err_msg)
+                self._set_stage("D_browser_launch", "failed", "browser_launch_failed", True, err_msg)
+                self._set_stage("E_browser_context", "failed", "browser_launch_failed", True, "Context not created because launch failed.")
                 self._set_state(
                     connection_status="error",
                     session_status="error",
                     reconnection_status="failed",
                     browser_launch_state="failed",
                     last_error=err_msg,
-                    last_error_category="launch_failed",
-                    last_error_retryable=True,
+                    last_error_category="browser_launch_failed",
+                    last_error_retryable=not is_dep,
                 )
                 self._add_event("error", err_msg)
                 raise
@@ -844,6 +951,23 @@ class WhatsAppWebService:
             )
             self._set_state(connection_status="loading_whatsapp")
 
+            # Stage G: External network reachability check before navigation
+            net_ok, net_cat, net_msg = _probe_whatsapp_network(timeout_sec=5.0)
+            self._set_stage("G_external_network", "ok" if net_ok else "failed", net_cat, True, net_msg)
+            if not net_ok:
+                close_browser()
+                self._set_state(
+                    connection_status="error",
+                    session_status="error",
+                    reconnection_status="failed",
+                    browser_launch_state="failed",
+                    last_error=net_msg,
+                    last_error_category="network_unavailable",
+                    last_error_retryable=True,
+                )
+                self._add_event("error", net_msg)
+                raise RuntimeError(net_msg)
+
             # Bounded retry with exponential backoff (max 2 attempts) for transient navigation failures
             last_nav_exc: Exception | None = None
             for attempt in range(1, 3):
@@ -863,17 +987,22 @@ class WhatsAppWebService:
             if last_nav_exc is not None:
                 close_browser()
                 err_msg = redact_secrets(f"Failed to load web.whatsapp.com: {last_nav_exc}")
+                is_timeout = "timeout" in err_msg.lower()
+                cat = "whatsapp_load_timeout" if is_timeout else "navigation_failed"
+                self._set_stage("H_whatsapp_navigation", "failed", cat, True, err_msg)
                 self._set_state(
                     connection_status="error",
                     session_status="error",
                     reconnection_status="failed",
                     browser_launch_state="failed",
                     last_error=err_msg,
-                    last_error_category="navigation_failed",
+                    last_error_category=cat,
                     last_error_retryable=True,
                 )
                 self._add_event("error", err_msg)
                 raise last_nav_exc
+            self._set_stage("H_whatsapp_navigation", "ok", "none", False, "Navigated to web.whatsapp.com.")
+            self._set_stage("I_whatsapp_app_loaded", "ok", "none", False, "DOM content loaded on web.whatsapp.com.")
 
         def is_authenticated() -> bool:
             """Fast single-roundtrip DOM check for live authenticated WhatsApp Web session."""
@@ -1014,6 +1143,7 @@ class WhatsAppWebService:
                     )
                     if not was_connected:
                         self._add_event("success", "Real WhatsApp Web session authenticated and connected.")
+                    self._set_stage("J_whatsapp_auth_or_qr", "ok", "none", False, "Authenticated WhatsApp Web chat session verified.")
                     return
 
                 # 2. Check if QR expired / reload prompt visible
@@ -1077,6 +1207,7 @@ class WhatsAppWebService:
                             "info",
                             "Live QR code captured from web.whatsapp.com. Scan with WhatsApp -> Linked Devices.",
                         )
+                        self._set_stage("J_whatsapp_auth_or_qr", "ok", "none", False, "Genuine WhatsApp Web QR code detected.")
                     return
 
                 # 3b. Post-scan sync detection (QR disappeared, chats loading/organizing)

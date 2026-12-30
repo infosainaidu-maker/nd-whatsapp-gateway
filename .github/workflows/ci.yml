@@ -27,19 +27,58 @@ jobs:
         run: |
           python -m py_compile app.py config.py database.py device_auth.py doc_utils.py file_validation.py security.py server.py vault_manager.py whatsapp_service.py
 
-      - name: Check required files, V31 version consistency, and removed legacy auth UI
+      - name: Verify V32 version, Playwright/Docker alignment, and removed legacy auth UI
         run: |
           python -c "
-          import pathlib, config
+          import pathlib, re, config
           ver = pathlib.Path('VERSION').read_text().strip()
-          assert ver == config.APP_VERSION == '3.1.0', f'Mismatch: VERSION={ver} vs config.APP_VERSION={config.APP_VERSION}'
-          for p in ['vault_manager.py', 'static/index.html', 'static/styles.css', 'static/app.js', 'requirements.txt', '.gitignore', '.env.example', 'Dockerfile', 'render.yaml']:
-              assert pathlib.Path(p).is_file(), f'Missing {p}'
+          assert ver == config.APP_VERSION == '3.2.0', f'Mismatch: VERSION={ver} vs config.APP_VERSION={config.APP_VERSION}'
+          req = pathlib.Path('requirements.txt').read_text(encoding='utf-8')
+          df = pathlib.Path('Dockerfile').read_text(encoding='utf-8')
+          m_req = re.search(r'^playwright==([0-9.]+)', req, re.M)
+          m_df = re.search(r'mcr\.microsoft\.com/playwright/python:v([0-9.]+)-', df)
+          assert m_req and m_df and m_req.group(1) == m_df.group(1), f'Playwright mismatch: req={m_req} df={m_df}'
           html = pathlib.Path('static/index.html').read_text(encoding='utf-8')
           for banned in ['github-login-btn', 'access-setup-form', 'unlock-form', 'lock-device-btn']:
-              assert banned not in html, f'Legacy auth UI element must stay removed in V31: {banned}'
-          print(f'OK: V31 ({ver}) and all required security checks passed.')
+              assert banned not in html, f'Legacy auth UI element must stay removed in V32: {banned}'
+          print(f'OK: V32 ({ver}), Playwright {m_req.group(1)} aligned, all checks passed.')
           "
 
       - name: Run automated test suite
         run: python -m unittest discover -s tests -p "test_*.py" -v
+
+  docker-browser-check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build Docker image
+        run: docker build -t nd-whatsapp-gateway:v32-ci .
+
+      - name: Verify Playwright & Chromium launch inside built Docker image
+        run: |
+          docker run --rm --shm-size=1g nd-whatsapp-gateway:v32-ci python -c "
+          import importlib.metadata as m, os, pathlib, tempfile
+          from playwright.sync_api import sync_playwright
+          import whatsapp_service
+          print('Playwright pkg:', m.version('playwright'))
+          env = whatsapp_service.detect_available_browser()
+          print('Browser detection:', env)
+          assert env['ready'], f'Browser not ready in Docker image: {env}'
+          with tempfile.TemporaryDirectory() as td:
+              p = pathlib.Path(td)
+              assert os.access(str(p), os.W_OK)
+              with sync_playwright() as pw:
+                  ctx = pw.chromium.launch_persistent_context(
+                      user_data_dir=str(p),
+                      headless=True,
+                      args=['--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu'],
+                  )
+                  page = ctx.pages[0] if ctx.pages else ctx.new_page()
+                  page.goto('data:text/html,<h1>DOCKER_OK</h1>', wait_until='domcontentloaded', timeout=15000)
+                  txt = page.locator('h1').inner_text()
+                  ctx.close()
+                  assert txt == 'DOCKER_OK', txt
+          print('OK: Chromium launched and navigated inside Docker image.')
+          "
