@@ -358,6 +358,10 @@ class TestV30ServerAndAPI(unittest.TestCase):
         st_d, _, _ = _http_json(f"{self.base}/api/admin/dashboard", opener=self.opener)
         self.assertEqual(st_d, 423)
 
+        st_v1, v1_body, _ = _http_json(f"{self.base}/api/v1/account/status")
+        self.assertEqual(st_v1, 423)
+        self.assertEqual(v1_body["error"], "vault_locked")
+
         # Every legacy auth/bypass route must return 410 Gone
         for ep, meth in (
             ("/api/admin/auth/access-setup", "POST"),
@@ -611,6 +615,8 @@ class TestV30CloudAndRenderStartup(unittest.TestCase):
         self.assertIn("cloud-login-form", html)
         self.assertIn("/api/admin/auth/cloud-login", js)
         self.assertIn("requires_cloud_signin", js)
+        self.assertIn(".onrender\\.com", js)
+        self.assertIn("else if (res.status === 401", js)
 
 
 if __name__ == "__main__":

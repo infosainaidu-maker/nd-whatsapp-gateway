@@ -22,8 +22,6 @@ services:
         value: "1"
       - key: PLAYWRIGHT_BROWSERS_PATH
         value: /ms-playwright
-      - key: ND_SESSION_TTL_HOURS
-        value: "720"
       - key: PYTHONUNBUFFERED
         value: "1"
     disk:

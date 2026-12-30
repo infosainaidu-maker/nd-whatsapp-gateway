@@ -783,6 +783,19 @@ def make_handler(ctx: GatewayContext):
             ip = self._client_ip()
             req_id = (self.headers.get("X-Request-ID") or "").strip()[:64] or generate_request_id()
 
+            if not ctx.vault_unlocked:
+                self._send_json(
+                    423,
+                    {
+                        "ok": False,
+                        "request_id": req_id,
+                        "error": "vault_locked",
+                        "message": "Gateway vault is locked. Unlock the vault before calling API v1.",
+                    },
+                    extra_headers={"X-Request-ID": req_id},
+                )
+                return
+
             # Signed inbound webhook endpoint (authenticates via X-ND-Signature-256)
             if path == "/api/v1/webhooks/inbound" and method == "POST":
                 try:

@@ -6,7 +6,7 @@
 
   const state = {
     view: "dashboard",
-    mode: "local",
+    mode: /\.onrender\.com$/i.test(window.location.hostname || "") ? "cloud" : "local",
     admin: null,
     needsSetup: false,
     baseUrl: `${window.location.origin}/api/v1`,
@@ -128,9 +128,12 @@
     } catch {
       data = { ok: false, message: `Unexpected response (HTTP ${res.status})` };
     }
-    if ((res.status === 401 || res.status === 423) && path.startsWith("/api/admin/") && !path.includes("/auth/")) {
+    if (res.status === 423 && path.startsWith("/api/admin/") && !path.includes("/auth/")) {
       state.admin = null;
       showLocked();
+    } else if (res.status === 401 && path.startsWith("/api/admin/") && !path.includes("/auth/")) {
+      state.admin = null;
+      showAuth();
     }
     return { status: res.status, ok: res.ok && data.ok !== false, data };
   }

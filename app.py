@@ -305,14 +305,19 @@ def main() -> None:
     print(f"  Local Dashboard : {local_url}")
     print(f"  LAN / Mobile    : {lan_url}")
     print(f"  API Base URL    : {local_url}/api/v1")
+    is_cloud = OPERATING_MODE == "cloud"
     print(f"  Operating Mode  : {OPERATING_MODE.upper()}")
-    print(f"  Vault Security  : AES-256-GCM + scrypt (Every-Launch Unlock)")
+    print(f"  Vault Security  : AES-256-GCM + scrypt ({'Hosted Env Unlock + Cloud Sign-In' if is_cloud else 'Every-Launch Native Unlock'})")
     print(f"  Vault Folder    : {vault.vault_dir.name} ({VAULT_FOLDER_NAME})")
     print(f"  GitHub Login    : REMOVED")
     print(f"  Trusted Devices : REMOVED")
     print(f"  Meta Cloud API  : NOT REQUIRED")
     print("=" * 64)
-    print("  Press Ctrl+C or click 'Lock & Exit Vault' to lock safely.")
+    print(
+        "  Running in hosted cloud mode. Browser Sign Out keeps the server online."
+        if is_cloud
+        else "  Press Ctrl+C or click 'Lock & Exit Vault' to lock safely."
+    )
     print()
 
     if AUTO_OPEN_BROWSER and os.environ.get("ND_NO_BROWSER", "").lower() not in ("1", "true"):
