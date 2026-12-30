@@ -892,7 +892,8 @@
     $("#conn-stat-connection").textContent = authSt !== st ? `${authSt} (${st})` : st;
     $("#conn-stat-session").textContent = wa.session_status || "inactive";
     $("#conn-stat-reconnect").textContent = wa.reconnection_status || "idle";
-    $("#conn-stat-browser").textContent = wa.browser_channel || (wa.browser_engine_ready ? "Detected (Idle)" : "Not Found");
+    const bVer = wa.browser_version ? ` (${wa.browser_version})` : "";
+    $("#conn-stat-browser").textContent = (wa.browser_channel || (wa.browser_engine_ready ? "Detected (Idle)" : "Not Found")) + bVer;
     $("#conn-stat-connected-at").textContent = fmtDate(wa.connected_at);
     $("#conn-stat-checked").textContent = fmtDate(wa.last_checked_at);
 
@@ -924,6 +925,7 @@
         worker_start_failed: "Could not start the browser worker thread. Check server resources and retry.",
         auth_stuck_timeout: "Authentication timed out without loading chats. Click Preview Live WhatsApp to inspect, then click Auto-Solve / Heal (keeps saved session).",
         qr_load_timeout: "WhatsApp Web did not display a QR code in time. Click Preview Live WhatsApp to inspect, then click Auto-Solve / Heal or Connect WhatsApp.",
+        unsupported_browser: "Redeploy the latest Render Docker build (includes official Google Chrome Stable) or update Chrome on desktop, then click Connect WhatsApp.",
         session_error: "Check Session Event Log and retry if needed.",
       };
       errEl.innerHTML = `

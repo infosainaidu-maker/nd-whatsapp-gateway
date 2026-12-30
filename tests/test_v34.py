@@ -785,6 +785,35 @@ class V34TargetedRegressionTests(unittest.TestCase):
             finally:
                 _ws.detect_available_browser = orig_detect
 
+    def test_18_unsupported_browser_priority_and_full_chromium_channel_pick(self) -> None:
+        strong_dom = {
+            "has_pane_side": True,
+            "has_search_input": True,
+            "has_chat_list_container": True,
+            "chat_row_count": 5,
+            "header_action_count": 3,
+            "has_composer": True,
+        }
+        self.assertEqual(
+            classify_auth_signals({**strong_dom, "has_unsupported_browser": True}),
+            "browser_error",
+        )
+        with tempfile.TemporaryDirectory() as td:
+            wa = WhatsAppWebService(session_dir=pathlib.Path(td))
+            wa._env_info = {"playwright_installed": True, "browsers": [{"channel": "chromium", "path": "/ms-playwright/chrome"}], "ready": True}
+            # Must choose full 'chromium' channel (NOT None / chrome-headless-shell)
+            self.assertEqual(wa._pick_browser_channel(), "chromium")
+            wa._env_info = {
+                "playwright_installed": True,
+                "browsers": [
+                    {"channel": "chromium", "path": "/ms-playwright/chrome"},
+                    {"channel": "chrome", "path": "/usr/bin/google-chrome-stable"},
+                ],
+                "ready": True,
+            }
+            # Must prefer official Google Chrome Stable when installed
+            self.assertEqual(wa._pick_browser_channel(), "chrome")
+
 
 if __name__ == "__main__":
     unittest.main()

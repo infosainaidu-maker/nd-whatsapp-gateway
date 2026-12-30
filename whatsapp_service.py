@@ -149,6 +149,8 @@ def classify_auth_signals(
     # 1. Terminal / failure states take highest priority
     if signals.get("browser_closed"):
         return "browser_error"
+    if signals.get("has_unsupported_browser"):
+        return "browser_error"
     if signals.get("network_error"):
         return "network_error"
     if signals.get("has_logged_out_signal"):
@@ -475,6 +477,7 @@ class WhatsAppWebService:
             "last_error_retryable": False,
             "connect_attempts": 0,
             "browser_channel": None,
+            "browser_version": None,
             "browser_engine_ready": self._env_info["ready"],
             "available_browsers": self._env_info["browsers"],
             "playwright_installed": self._env_info["playwright_installed"],
@@ -584,6 +587,7 @@ class WhatsAppWebService:
                 "playwright_version": _get_playwright_version(),
                 "available_browser_channels": [b.get("channel") for b in (self._state.get("available_browsers") or [])],
                 "browser_channel": self._state.get("browser_channel"),
+                "browser_version": self._state.get("browser_version"),
                 "browser_launch_state": self._state.get("browser_launch_state", "idle"),
                 "chromium_launch_result": launch_state,
                 "context_health": ctx_state,
@@ -1082,11 +1086,14 @@ class WhatsAppWebService:
         if preferred in ("chrome", "msedge") and preferred in available:
             return preferred
         if preferred == "chromium" and "chromium" in available:
-            return None
+            return "chromium"
         if "chrome" in available:
             return "chrome"
         if "msedge" in available:
             return "msedge"
+        if "chromium" in available:
+            # Prefer full Chrome for Testing over stripped chrome-headless-shell
+            return "chromium"
         return None
 
     def _run_worker(self) -> None:
@@ -1104,9 +1111,10 @@ class WhatsAppWebService:
         qr_ever_shown = False
         missed_auth_checks = 0
         auth_confirm_streak = 0
+        tried_unsupported_recovery = False
 
         def close_browser() -> None:
-            nonlocal context, page, pw, qr_ever_shown, auth_sync_started_at, auth_sync_warned, loading_started_at, loading_warned, missed_auth_checks, auth_confirm_streak
+            nonlocal context, page, pw, qr_ever_shown, auth_sync_started_at, auth_sync_warned, loading_started_at, loading_warned, missed_auth_checks, auth_confirm_streak, tried_unsupported_recovery
             qr_ever_shown = False
             auth_sync_started_at = None
             auth_sync_warned = False
@@ -1114,6 +1122,7 @@ class WhatsAppWebService:
             loading_warned = False
             missed_auth_checks = 0
             auth_confirm_streak = 0
+            tried_unsupported_recovery = False
             try:
                 if context is not None:
                     context.close()
@@ -1184,10 +1193,27 @@ class WhatsAppWebService:
                 if channel:
                     launch_kwargs["channel"] = channel
 
-                context = pw.chromium.launch_persistent_context(**launch_kwargs)
+                try:
+                    context = pw.chromium.launch_persistent_context(**launch_kwargs)
+                except Exception:
+                    # Only fall back from full 'chromium' channel to default bundled shell if full binary isn't installed
+                    if channel == "chromium":
+                        launch_kwargs.pop("channel", None)
+                        channel = None
+                        context = pw.chromium.launch_persistent_context(**launch_kwargs)
+                    else:
+                        raise
                 page = context.pages[0] if context.pages else context.new_page()
+                browser_ver = None
+                try:
+                    ua_str = str(page.evaluate("() => navigator.userAgent") or "")
+                    m_ver = re.search(r"(HeadlessChrome|Chrome|Edg)/([0-9.]+)", ua_str)
+                    if m_ver:
+                        browser_ver = f"{m_ver.group(1)}/{m_ver.group(2)}"
+                except Exception:
+                    browser_ver = None
                 self._set_stage("C_browser_dependencies", "ok", "none", False, "Browser runtime dependencies loaded.")
-                self._set_stage("D_browser_launch", "ok", "none", False, f"Launched {channel or 'chromium'} successfully.")
+                self._set_stage("D_browser_launch", "ok", "none", False, f"Launched {channel or 'chromium'} ({browser_ver or 'unknown'}) successfully.")
                 self._set_stage("E_browser_context", "ok", "none", False, "Persistent browser context opened.")
             except Exception as launch_exc:
                 # Guarantee zero orphaned partial browser/playwright resources on launch failure
@@ -1212,6 +1238,7 @@ class WhatsAppWebService:
 
             self._set_state(
                 browser_channel=channel or "chromium",
+                browser_version=browser_ver,
                 browser_launch_state="launched",
                 connection_status="browser_ready",
                 session_status="pending_qr",
@@ -1357,6 +1384,12 @@ class WhatsAppWebService:
                             '[data-testid="confirm-popup"]',
                             'div[data-animate-modal-popup="true"] button',
                         ]) && /logged out|phone not connected|unlink/i.test(bodyText);
+                        const hasUnsupportedBrowser = (
+                            /whatsapp works with google chrome/i.test(bodyText) ||
+                            /update google chrome/i.test(bodyText) ||
+                            /browser is not supported/i.test(bodyText) ||
+                            /to use whatsapp,\\s*update chrome/i.test(bodyText)
+                        );
                         const netErr = (
                             /ERR_INTERNET_DISCONNECTED|ERR_NAME_NOT_RESOLVED|ERR_CONNECTION_REFUSED|ERR_NETWORK_CHANGED/i.test(bodyText) ||
                             (location && /^chrome-error:/.test(location.href || ''))
@@ -1381,6 +1414,7 @@ class WhatsAppWebService:
                             has_search_text_hint: Boolean(hasSearchHint),
                             has_sync_text_hint: Boolean(hasSyncHint),
                             has_logged_out_signal: Boolean(hasLoggedOutSignal),
+                            has_unsupported_browser: Boolean(hasUnsupportedBrowser),
                         };
                     }"""
                 )
@@ -1411,8 +1445,43 @@ class WhatsAppWebService:
             except Exception:
                 return None
 
+        def dismiss_harmless_popups() -> str | None:
+            """Auto-dismiss ONLY harmless informational or multi-window 'Use here' prompts.
+
+            NEVER clicks Logout, Unlink, Delete, Block, Report, or security dialogs.
+            """
+            if page is None or page.is_closed():
+                return None
+            try:
+                action = page.evaluate(
+                    """() => {
+                        const modals = Array.from(document.querySelectorAll('div[role="dialog"], div[data-animate-modal-popup="true"]'));
+                        const danger = /log ?out|unlink|delete|remove|block|report|reset|erase/i;
+                        const safeExact = ['use here', 'got it', 'continue', 'not now', 'ok'];
+                        for (const m of modals) {
+                            const txt = (m.innerText || '');
+                            if (!txt || danger.test(txt)) continue;
+                            const isKnownSafe = /open in another window|what's new|whats new|introducing|update available|stay connected/i.test(txt);
+                            const btns = Array.from(m.querySelectorAll('button, [role="button"]'));
+                            for (const b of btns) {
+                                const r = b.getBoundingClientRect();
+                                if (r.width <= 0 || r.height <= 0) continue;
+                                const label = (b.innerText || b.getAttribute('aria-label') || '').trim().toLowerCase();
+                                if (label === 'use here' || (isKnownSafe && safeExact.includes(label))) {
+                                    b.click();
+                                    return label;
+                                }
+                            }
+                        }
+                        return null;
+                    }"""
+                )
+                return str(action) if action else None
+            except Exception:
+                return None
+
         def inspect_page() -> None:
-            nonlocal page, auth_sync_started_at, auth_sync_warned, loading_started_at, loading_warned, qr_ever_shown, missed_auth_checks, auth_confirm_streak
+            nonlocal page, auth_sync_started_at, auth_sync_warned, loading_started_at, loading_warned, qr_ever_shown, missed_auth_checks, auth_confirm_streak, tried_unsupported_recovery
             if page is None or page.is_closed():
                 auth_confirm_streak = 0
                 with self._lock:
@@ -1434,11 +1503,66 @@ class WhatsAppWebService:
                     self._add_event("error", "Browser window closed unexpectedly.")
                 return
             try:
+                dismissed = dismiss_harmless_popups()
+                if dismissed:
+                    self._add_event("info", f"Auto-closed WhatsApp Web informational prompt ('{dismissed}').")
                 sigs = collect_auth_signals()
                 with self._lock:
                     prev_auth = str(self._state.get("auth_state") or "disconnected")
                     cur_status = str(self._state.get("connection_status") or "disconnected")
+                    b_chan = self._state.get("browser_channel") or "chromium"
+                    b_ver = self._state.get("browser_version") or "unknown"
                 detected_auth = classify_auth_signals(sigs, qr_ever_shown=qr_ever_shown, prev_auth_state=prev_auth)
+
+                # -1. Unsupported-browser gate ('WhatsApp works with Google Chrome 100+')
+                if sigs.get("has_unsupported_browser"):
+                    auth_confirm_streak = 0
+                    if not tried_unsupported_recovery:
+                        tried_unsupported_recovery = True
+                        self._add_event(
+                            "warning",
+                            f"WhatsApp Web showed 'Update Google Chrome / unsupported browser' ({b_chan}, {b_ver}). "
+                            "Clearing stale service-worker/cache once and reloading (cookies preserved)...",
+                        )
+                        try:
+                            page.evaluate(
+                                """async () => {
+                                    if (navigator.serviceWorker && navigator.serviceWorker.getRegistrations) {
+                                        const regs = await navigator.serviceWorker.getRegistrations();
+                                        for (const r of regs) { try { await r.unregister(); } catch (e) {} }
+                                    }
+                                    if (window.caches && caches.keys) {
+                                        const keys = await caches.keys();
+                                        for (const k of keys) { try { await caches.delete(k); } catch (e) {} }
+                                    }
+                                }"""
+                            )
+                        except Exception:
+                            pass
+                        try:
+                            page.reload(wait_until="commit", timeout=30000)
+                        except Exception:
+                            pass
+                        return
+                    err_msg = (
+                        f"WhatsApp Web blocked this browser as unsupported ('WhatsApp works with Google Chrome 100+'). "
+                        f"Running {b_chan} ({b_ver}). Redeploy the latest Render Docker image with official Google Chrome Stable "
+                        f"(or update Chrome/Edge on desktop), then click Connect WhatsApp."
+                    )
+                    self._set_stage("I_whatsapp_app_loaded", "failed", "unsupported_browser", False, err_msg)
+                    self._set_state(
+                        connection_status="error",
+                        auth_state="browser_error",
+                        session_status="error",
+                        reconnection_status="failed",
+                        qr_data_url=None,
+                        auth_signals=sigs,
+                        last_error=err_msg,
+                        last_error_category="unsupported_browser",
+                        last_error_retryable=True,
+                    )
+                    self._add_event("error", err_msg)
+                    return
 
                 # 0. Network error page detected (never deletes valid session!)
                 if detected_auth == "network_error":

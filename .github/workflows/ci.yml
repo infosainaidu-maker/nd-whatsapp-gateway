@@ -68,29 +68,51 @@ jobs:
       - name: Build Docker image
         run: docker build -t nd-whatsapp-gateway:v34-ci .
 
-      - name: Verify Playwright & Chromium launch inside built Docker image
+      - name: Verify Playwright, Google Chrome, & WhatsApp compatibility inside built Docker image
         run: |
           docker run --rm --shm-size=1g nd-whatsapp-gateway:v34-ci python -c "
-          import importlib.metadata as m, os, pathlib, tempfile
+          import importlib.metadata as m, os, pathlib, tempfile, time
           from playwright.sync_api import sync_playwright
           import whatsapp_service
           print('Playwright pkg:', m.version('playwright'))
           env = whatsapp_service.detect_available_browser()
           print('Browser detection:', env)
           assert env['ready'], f'Browser not ready in Docker image: {env}'
+          ch = 'chrome' if any(b['channel'] == 'chrome' for b in env['browsers']) else 'chromium'
+          print('Selected channel:', ch)
           with tempfile.TemporaryDirectory() as td:
               p = pathlib.Path(td)
               assert os.access(str(p), os.W_OK)
               with sync_playwright() as pw:
                   ctx = pw.chromium.launch_persistent_context(
                       user_data_dir=str(p),
+                      channel=ch,
                       headless=True,
                       args=['--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu'],
+                      viewport={'width': 1280, 'height': 860},
                   )
                   page = ctx.pages[0] if ctx.pages else ctx.new_page()
+                  print('User-Agent:', page.evaluate('() => navigator.userAgent'))
                   page.goto('data:text/html,<h1>DOCKER_OK</h1>', wait_until='domcontentloaded', timeout=15000)
                   txt = page.locator('h1').inner_text()
-                  ctx.close()
                   assert txt == 'DOCKER_OK', txt
-          print('OK: Chromium launched and navigated inside Docker image.')
+                  try:
+                      page.goto('https://web.whatsapp.com', wait_until='commit', timeout=25000)
+                      for _ in range(18):
+                          time.sleep(1)
+                          info = page.evaluate('''() => ({
+                              title: document.title,
+                              canvases: document.querySelectorAll('canvas').length,
+                              unsupported: /whatsapp works with google chrome|update google chrome|browser is not supported/i.test((document.body && document.body.innerText) || ''),
+                          })''')
+                          if info['canvases'] > 0 or info['unsupported']:
+                              print('WA_CHECK:', info)
+                              assert not info['unsupported'], f'WhatsApp rejected Docker browser: {info}'
+                              break
+                  except AssertionError:
+                      raise
+                  except Exception as exc:
+                      print('WA_CHECK_NETWORK_SKIP:', exc)
+                  ctx.close()
+          print('OK: Official Chrome/Chromium launched cleanly inside Docker image.')
           "
