@@ -23,16 +23,27 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
       - name: Check Python syntax
         run: |
           python -m py_compile app.py config.py database.py device_auth.py doc_utils.py file_validation.py security.py server.py vault_manager.py whatsapp_service.py
 
-      - name: Verify V33 version, Playwright/Docker alignment, and removed legacy auth UI
+      - name: Check JavaScript syntax & run polling regression tests
+        run: |
+          node --check static/wa_poller.js
+          node --check static/app.js
+          node --test tests/test_wa_poller.js
+
+      - name: Verify V34 version, Playwright/Docker alignment, and removed legacy auth UI
         run: |
           python -c "
           import pathlib, re, config
           ver = pathlib.Path('VERSION').read_text().strip()
-          assert ver == config.APP_VERSION == '3.3.0', f'Mismatch: VERSION={ver} vs config.APP_VERSION={config.APP_VERSION}'
+          assert ver == config.APP_VERSION == '3.4.0', f'Mismatch: VERSION={ver} vs config.APP_VERSION={config.APP_VERSION}'
           req = pathlib.Path('requirements.txt').read_text(encoding='utf-8')
           df = pathlib.Path('Dockerfile').read_text(encoding='utf-8')
           m_req = re.search(r'^playwright==([0-9.]+)', req, re.M)
@@ -40,8 +51,9 @@ jobs:
           assert m_req and m_df and m_req.group(1) == m_df.group(1), f'Playwright mismatch: req={m_req} df={m_df}'
           html = pathlib.Path('static/index.html').read_text(encoding='utf-8')
           for banned in ['github-login-btn', 'access-setup-form', 'unlock-form', 'lock-device-btn']:
-              assert banned not in html, f'Legacy auth UI element must stay removed in V33: {banned}'
-          print(f'OK: V33 ({ver}), Playwright {m_req.group(1)} aligned, all checks passed.')
+              assert banned not in html, f'Legacy auth UI element must stay removed in V34: {banned}'
+          assert 'wa_poller.js' in html, 'wa_poller.js must be loaded by index.html'
+          print(f'OK: V34 ({ver}), Playwright {m_req.group(1)} aligned, all checks passed.')
           "
 
       - name: Run automated test suite
@@ -54,11 +66,11 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Build Docker image
-        run: docker build -t nd-whatsapp-gateway:v33-ci .
+        run: docker build -t nd-whatsapp-gateway:v34-ci .
 
       - name: Verify Playwright & Chromium launch inside built Docker image
         run: |
-          docker run --rm --shm-size=1g nd-whatsapp-gateway:v33-ci python -c "
+          docker run --rm --shm-size=1g nd-whatsapp-gateway:v34-ci python -c "
           import importlib.metadata as m, os, pathlib, tempfile
           from playwright.sync_api import sync_playwright
           import whatsapp_service

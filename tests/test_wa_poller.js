@@ -1,0 +1,203 @@
+"use strict";
+
+const assert = require("node:assert/strict");
+const { test } = require("node:test");
+const { createWaPoller, parseServerSeq } = require("../static/wa_poller.js");
+
+function makeFakeClock() {
+  let nextId = 1;
+  const timers = new Map();
+  return {
+    setTimeoutFn(fn, ms) {
+      const id = nextId++;
+      timers.set(id, { fn, ms });
+      return id;
+    },
+    clearTimeoutFn(id) {
+      timers.delete(id);
+    },
+    count() {
+      return timers.size;
+    },
+    async runNext() {
+      const first = timers.entries().next();
+      if (first.done) return false;
+      const [id, entry] = first.value;
+      timers.delete(id);
+      await entry.fn();
+      return true;
+    },
+  };
+}
+
+function makeResp(wa, ok = true) {
+  return { ok, status: ok ? 200 : 503, data: ok ? { ok: true, whatsapp: wa } : { ok: false, error: "temp_error" } };
+}
+
+test("parseServerSeq handles missing, zero, negative, NaN, and valid values", () => {
+  assert.equal(parseServerSeq(null), null);
+  assert.equal(parseServerSeq(undefined), null);
+  assert.equal(parseServerSeq(""), null);
+  assert.equal(parseServerSeq(0), null);
+  assert.equal(parseServerSeq(-3), null);
+  assert.equal(parseServerSeq("bad"), null);
+  assert.equal(parseServerSeq(NaN), null);
+  assert.equal(parseServerSeq(7), 7);
+  assert.equal(parseServerSeq("12"), 12);
+});
+
+test("V34 polling executes 1st, 2nd, 3rd+ requests and never self-invalidates", async () => {
+  const clock = makeFakeClock();
+  const seen = [];
+  const authChanges = [];
+  const sequence = [
+    { connection_status: "qr_ready", auth_state: "qr_required", state_seq: 2, state_epoch: "ep1", qr_data_url: "data:image/png;base64,QR1" },
+    { connection_status: "authenticating", auth_state: "qr_scanned", state_seq: 3, state_epoch: "ep1", qr_data_url: null },
+    { connection_status: "authenticating", auth_state: "syncing", state_seq: 4, state_epoch: "ep1", qr_data_url: null },
+    { connection_status: "connected", auth_state: "connected", state_seq: 5, state_epoch: "ep1", qr_data_url: null },
+  ];
+  let idx = 0;
+
+  const poller = createWaPoller({
+    fetchStatus: async () => makeResp(sequence[Math.min(idx++, sequence.length - 1)]),
+    shouldPoll: () => true,
+    onState: (wa) => seen.push(`${wa.auth_state}:${wa.state_seq}`),
+    onAuthChange: (wa) => authChanges.push(wa.auth_state),
+    setTimeoutFn: clock.setTimeoutFn,
+    clearTimeoutFn: clock.clearTimeoutFn,
+  });
+
+  poller.start();
+  await clock.runNext(); // 1st request
+  await clock.runNext(); // 2nd request
+  await clock.runNext(); // 3rd request
+  await clock.runNext(); // 4th request
+
+  assert.deepEqual(seen, ["qr_required:2", "qr_scanned:3", "syncing:4", "connected:5"]);
+  assert.deepEqual(authChanges, ["qr_required", "qr_scanned", "syncing", "connected"]);
+  assert.equal(clock.count(), 1, "Next timer must remain scheduled after every response");
+  assert.equal(poller.getDebugSnapshot().completedRequests, 4);
+  poller.stop();
+  assert.equal(clock.count(), 0);
+});
+
+test("stale backend state_seq responses cannot overwrite newer state", async () => {
+  const clock = makeFakeClock();
+  const seen = [];
+  const seq = [
+    { connection_status: "connected", auth_state: "connected", state_seq: 10, state_epoch: "ep1" },
+    { connection_status: "qr_ready", auth_state: "qr_required", state_seq: 4, state_epoch: "ep1" }, // stale!
+    { connection_status: "connected", auth_state: "connected", state_seq: 11, state_epoch: "ep1" },
+  ];
+  let idx = 0;
+
+  const poller = createWaPoller({
+    fetchStatus: async () => makeResp(seq[idx++]),
+    onState: (wa) => seen.push(`${wa.auth_state}:${wa.state_seq}`),
+    setTimeoutFn: clock.setTimeoutFn,
+    clearTimeoutFn: clock.clearTimeoutFn,
+  });
+
+  poller.start();
+  await clock.runNext();
+  await clock.runNext();
+  await clock.runNext();
+
+  assert.deepEqual(seen, ["connected:10", "connected:11"]);
+  assert.equal(poller.getDebugSnapshot().staleCount, 1);
+  poller.stop();
+});
+
+test("backend state_epoch change resets state_seq after server restart", async () => {
+  const clock = makeFakeClock();
+  const seen = [];
+  const seq = [
+    { connection_status: "connected", auth_state: "connected", state_seq: 42, state_epoch: "boot_A" },
+    { connection_status: "qr_ready", auth_state: "qr_required", state_seq: 2, state_epoch: "boot_B" },
+  ];
+  let idx = 0;
+
+  const poller = createWaPoller({
+    fetchStatus: async () => makeResp(seq[idx++]),
+    onState: (wa) => seen.push(`${wa.auth_state}:${wa.state_seq}`),
+    setTimeoutFn: clock.setTimeoutFn,
+    clearTimeoutFn: clock.clearTimeoutFn,
+  });
+
+  poller.start();
+  await clock.runNext();
+  await clock.runNext();
+  assert.deepEqual(seen, ["connected:42", "qr_required:2"]);
+  poller.stop();
+});
+
+test("switching views stops polling and returning restarts cleanly without duplicates", async () => {
+  const clock = makeFakeClock();
+  let view = "connection";
+  let hits = 0;
+
+  const poller = createWaPoller({
+    fetchStatus: async () => {
+      hits += 1;
+      return makeResp({ connection_status: "qr_ready", auth_state: "qr_required", state_seq: hits, state_epoch: "ep1" });
+    },
+    shouldPoll: () => view === "connection",
+    setTimeoutFn: clock.setTimeoutFn,
+    clearTimeoutFn: clock.clearTimeoutFn,
+  });
+
+  poller.start();
+  poller.start(); // duplicate start must replace previous timer
+  assert.equal(clock.count(), 1);
+  await clock.runNext();
+  assert.equal(hits, 1);
+
+  // Switch away from connection view
+  view = "dashboard";
+  poller.stop();
+  assert.equal(clock.count(), 0);
+  assert.equal(poller.getDebugSnapshot().running, false);
+
+  // Return to connection view
+  view = "connection";
+  poller.start();
+  assert.equal(clock.count(), 1);
+  await clock.runNext();
+  assert.equal(hits, 2);
+  poller.stop();
+});
+
+test("temporary network errors back off without stopping polling or false disconnect", async () => {
+  const clock = makeFakeClock();
+  const errors = [];
+  let recovered = 0;
+  const states = [];
+  let attempt = 0;
+
+  const poller = createWaPoller({
+    fetchStatus: async () => {
+      attempt += 1;
+      if (attempt === 1) return makeResp({ connection_status: "connected", auth_state: "connected", state_seq: 1, state_epoch: "ep1" });
+      if (attempt >= 2 && attempt <= 4) throw new TypeError("Network down");
+      return makeResp({ connection_status: "connected", auth_state: "connected", state_seq: 2, state_epoch: "ep1" });
+    },
+    onState: (wa) => states.push(wa.auth_state),
+    onTransientError: (n) => errors.push(n),
+    onTransientRecovered: () => { recovered += 1; },
+    setTimeoutFn: clock.setTimeoutFn,
+    clearTimeoutFn: clock.clearTimeoutFn,
+  });
+
+  poller.start();
+  await clock.runNext(); // ok connected
+  await clock.runNext(); // fail 1 (no error banner yet!)
+  await clock.runNext(); // fail 2 (no error banner yet!)
+  assert.deepEqual(errors, []);
+  await clock.runNext(); // fail 3 -> transient warning
+  assert.deepEqual(errors, [3]);
+  await clock.runNext(); // recovered!
+  assert.equal(recovered, 1);
+  assert.deepEqual(states, ["connected", "connected"]);
+  assert.equal(clock.count(), 1);
+  poller.stop();
+});

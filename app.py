@@ -301,7 +301,7 @@ def main() -> None:
                 if not ctx.vault_unlocked or not vault.unlocked:
                     return
                 try:
-                    vault.save_encrypted()
+                    ctx.save_full_cloud_snapshot()
                 except Exception as exc:
                     print(f"[WARNING] Periodic encrypted vault snapshot failed: {exc}")
         threading.Thread(target=_periodic_cloud_save, name="ND-Cloud-Vault-Sync", daemon=True).start()

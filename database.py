@@ -548,6 +548,32 @@ class Database:
         cur = self.execute("DELETE FROM api_keys WHERE id = ?", (key_id,))
         return cur.rowcount > 0
 
+    def get_api_key_raw(self, key_id: str) -> dict[str, Any] | None:
+        return self.query_one("SELECT * FROM api_keys WHERE id = ?", (key_id,))
+
+    def restore_api_key_raw(self, row: dict[str, Any]) -> None:
+        """Atomically restore a previously captured api_keys row after failed durable persistence."""
+        self.execute(
+            """
+            INSERT OR REPLACE INTO api_keys
+            (id, app_id, name, key_prefix, key_last4, key_hash, is_active, request_count, last_used_at, created_at, revoked_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                row["id"],
+                row["app_id"],
+                row["name"],
+                row["key_prefix"],
+                row["key_last4"],
+                row["key_hash"],
+                row["is_active"],
+                row["request_count"],
+                row.get("last_used_at"),
+                row["created_at"],
+                row.get("revoked_at"),
+            ),
+        )
+
     # ---------- Business Profiles / Industry Formats ----------
 
     def list_business_profiles(self) -> list[dict[str, Any]]:

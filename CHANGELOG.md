@@ -1,5 +1,33 @@
 # Changelog
 
+## V34 (3.4.0) — 2026-12-30 — Final Critical Bug Fix & Production Reliability Repair (Source-Only)
+
+### Non-Negotiable Scope
+- **V28 EXE untouched:** `exe/NDWhatsAppGateway_v28.exe` was NOT modified, rebuilt, replaced, renamed, or deleted.
+
+### Critical Fix 1 — Frontend WhatsApp Polling Self-Invalidation (`static/wa_poller.js`, `static/app.js`, `static/index.html`)
+- **Fixed V33 Polling Bug:** In V33, `startWaPoll()` assigned `pollToken = ++_waPollSeq` and then incremented `_waPollSeq` again inside `tick()` (`reqSeq = ++_waPollSeq`), causing `pollToken !== _waPollSeq` to discard the very first response and halt polling.
+- **Fixed Ignored `opts.signal` in `api()`:** Wired external `AbortSignal` cleanly into `fetch()` with distinct `cancelled` vs `timeout` handling.
+- Extracted production polling state machine into `static/wa_poller.js` strictly separating `lifecycleToken`, `requestSeq`, and `lastServerSeq` + `state_epoch` (resets sequence cleanly after backend restart).
+- Added Node.js regression test suite `tests/test_wa_poller.js` executing the exact production controller across multiple cycles, stale responses, epoch restarts, view switching, and network backoff (**6/6 PASS**).
+
+### Critical Fix 2 — Conservative Authentication Classifier & Stability Streak (`whatsapp_service.py`)
+- **Fixed V33 Single-Selector False Positive:** Removed `auth_score >= 2` logic where a single selector (`has_pane_side`, `has_search_input`, `has_chat_list_container`, `has_composer`) could report `connected`.
+- Reordered priority so terminal/failure states (`browser_error`, `network_error`, `logged_out`, `qr_expired`, `qr_required`) ALWAYS override stale chat DOM behind modals.
+- Grouped DOM landmarks into 5 independent functional groups (`g_nav`, `g_header`, `g_search`, `g_content`, `g_composer`) so duplicate selectors cannot double-count; requires `>= 3` groups or `>= 2` with `g_nav` + substantive content (`chat_row_count > 0` or `g_composer`).
+- Added 2-observation stability confirmation streak (`auth_confirm_streak >= 2`) before promoting to `connected`.
+- Added `state_epoch`, `last_status_update_at`, `pending_commands`, and `try/finally` worker crash cleanup (unblocks queued callers, resets `_connect_inflight`).
+
+### Critical Fix 3 — Serialized Cloud Session Persistence & Rollback (`server.py`, `database.py`, `vault_manager.py`, `app.py`)
+- Serialized all cloud DB mutations, cache updates, and encrypted snapshots under `GatewayContext._state_tx_lock` (`threading.RLock()`), preventing concurrent logins/logouts/key updates from interleaving or allowing stale snapshots to overwrite newer state.
+- Routed `app.py`'s periodic cloud snapshot through `ctx.save_full_cloud_snapshot()`.
+- Added `Database.get_api_key_raw()` / `restore_api_key_raw()` for exact pre-mutation SQLite rollback on failed persistence across `PUT`, `DELETE`, `revoke`, `reactivate`, and `regenerate`.
+- Added `_pending_revocations` / `_pending_clear_all` so a session whose durable revocation failed stays blocked in-memory and automatically flushes on the next successful save (never resurrecting after restart).
+- Added orphaned `.tmp_nd_*` cleanup on vault open in `vault_manager.py` and `_snapshot_seq` tracking.
+
+### Diagnostics (`server.py`, `whatsapp_service.py`)
+- Enriched `GET /api/diagnostics` with `backend_status`, `data_dir_writable` (boolean), `persist_seq`, `pending_revocations_count`, `pending_clear_all`, `state_epoch`, `last_status_update_at`, and `pending_commands` (strictly non-secret).
+
 ## V33 (3.3.0) — 2026-12-30 — Complete Production Source Fix (Source-Only)
 
 ### Non-Negotiable Scope

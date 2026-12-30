@@ -356,6 +356,13 @@ class EncryptedVault:
                 raise VaultCorruptedError("Vault verification record is corrupted. Existing files were not modified.") from exc
 
             vault = cls(vault_dir=vault_dir, key=key, meta=meta)
+            # Clean up orphaned atomic temp files left by an interrupted snapshot without touching active .enc files
+            for orphan in vault_dir.glob(".tmp_nd_*"):
+                try:
+                    if orphan.is_file():
+                        orphan.unlink(missing_ok=True)
+                except OSError:
+                    pass
             vault._load_encrypted_payloads()
             return vault
 
@@ -486,7 +493,8 @@ class EncryptedVault:
                 return {"saved_files": [], "saved_at": self.last_saved_at}
             self._write_verified_enc(self.vault_dir / VAULT_DB_FILE, db_bytes, b"nd-vault-db-v30")
             self.last_saved_at = _utc_now_iso()
-            return {"saved_files": [VAULT_DB_FILE], "saved_at": self.last_saved_at}
+            self._snapshot_seq = int(getattr(self, "_snapshot_seq", 0)) + 1
+            return {"saved_files": [VAULT_DB_FILE], "saved_at": self.last_saved_at, "snapshot_seq": self._snapshot_seq}
 
     def save_encrypted(self) -> dict[str, Any]:
         """Atomically encrypt SQLite DB, WhatsApp session, and artifacts into the vault."""

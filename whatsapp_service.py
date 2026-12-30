@@ -109,62 +109,65 @@ def classify_auth_signals(
     qr_ever_shown: bool = False,
     prev_auth_state: str = "disconnected",
 ) -> str:
-    """Language-independent multi-signal classifier for WhatsApp Web auth state.
+    """Conservative, language-independent multi-signal WhatsApp Web auth classifier.
 
-    Never relies solely on English UI text or QR disappearance to declare 'connected'.
-    Expects strictly non-secret structural booleans/counts from the browser DOM.
+    V34 fixes:
+    - Evaluates terminal/failure states FIRST (browser_error, network_error,
+      logged_out, qr_expired, qr_required) so a logged-out modal or visible QR
+      is NEVER overridden by stale chat-navigation DOM behind it.
+    - Groups related selectors into 5 independent functional groups so duplicate
+      selectors cannot double-count and NO single selector ever proves 'connected'.
+    - Keeps 'syncing' strictly distinct from 'connected' while sync/progress runs.
+    - Preserves transitional state on a single temporary missing selector when
+      previously 'connected' instead of immediately inventing 'disconnected'.
     """
     if not isinstance(signals, dict):
         return "unknown"
+
+    # 1. Terminal / failure states take highest priority
     if signals.get("browser_closed"):
         return "browser_error"
     if signals.get("network_error"):
         return "network_error"
-
-    # Strong structural authenticated evidence (multiple independent UI landmarks)
-    auth_score = 0
-    if signals.get("has_pane_side"):
-        auth_score += 2
-    if signals.get("has_search_input"):
-        auth_score += 2
-    if signals.get("has_chat_list_container"):
-        auth_score += 2
-    if int(signals.get("chat_row_count") or 0) > 0:
-        auth_score += 2
-    if int(signals.get("header_action_count") or 0) >= 2:
-        auth_score += 1
-    if signals.get("has_composer"):
-        auth_score += 2
-    if signals.get("has_nav_sidebar"):
-        auth_score += 1
-    if signals.get("has_search_text_hint"):
-        auth_score += 1
+    if signals.get("has_logged_out_signal"):
+        return "logged_out"
 
     has_qr = bool(signals.get("has_qr_canvas"))
     has_qr_reload = bool(signals.get("has_qr_reload"))
     has_progress = bool(signals.get("has_progress_bar"))
     has_sync_text = bool(signals.get("has_sync_text_hint"))
-    has_logged_out_modal = bool(signals.get("has_logged_out_signal"))
-
-    if not has_qr and auth_score >= 2:
-        return "connected"
-
-    if has_logged_out_modal and not has_qr:
-        return "logged_out"
 
     if has_qr_reload and not has_qr:
         return "qr_expired"
-
     if has_qr:
         return "qr_required"
 
-    # QR disappeared after having been shown: distinguish syncing vs authenticating vs qr_scanned
+    # 2. Active post-scan synchronization remains distinct from 'connected'
     if has_sync_text or (qr_ever_shown and has_progress):
         return "syncing"
+
+    # 3. Independent functional UI evidence groups (max 1 per group; no double counting)
+    g_nav = bool(signals.get("has_pane_side") or signals.get("has_nav_sidebar"))
+    g_header = int(signals.get("header_action_count") or 0) >= 2
+    g_search = bool(signals.get("has_search_input"))
+    chat_rows = int(signals.get("chat_row_count") or 0)
+    g_content = bool(signals.get("has_chat_list_container") or chat_rows > 0)
+    g_composer = bool(signals.get("has_composer"))
+    groups = sum((g_nav, g_header, g_search, g_content, g_composer))
+    has_substantive_content = chat_rows > 0 or g_composer
+
+    if groups >= 3 or (groups >= 2 and g_nav and has_substantive_content):
+        return "connected"
+
+    # 4. Incomplete / transitional states — NEVER invent 'connected' from 1 selector or QR disappearance
+    if prev_auth_state == "connected" and groups >= 1:
+        return "authenticating"
     if qr_ever_shown and prev_auth_state in ("qr_required", "qr_scanned"):
         return "qr_scanned"
     if qr_ever_shown and prev_auth_state in ("authenticating", "syncing"):
         return prev_auth_state
+    if groups >= 1 and qr_ever_shown:
+        return "authenticating"
     if has_progress and not qr_ever_shown:
         return "loading"
     if prev_auth_state in ("initializing", "loading"):
@@ -391,10 +394,13 @@ class WhatsAppWebService:
             False,
             "Persistent profile directory is writable." if prof_ok else "Persistent profile directory is not writable.",
         )
+        import secrets as _secrets
+        self._state_epoch = _secrets.token_hex(8)
         self._state: dict[str, Any] = {
             "connection_status": "disconnected",  # backward-compatible status
-            "auth_state": "disconnected",         # V33 explicit 13-state auth detector value
+            "auth_state": "disconnected",         # V34 explicit 13-state auth detector value
             "state_seq": 1,                       # monotonic counter preventing stale frontend overwrites
+            "state_epoch": self._state_epoch,     # resets client state_seq cleanly after process restart
             "session_status": "inactive",         # inactive | pending_qr | pending_pairing | active | expired | logged_out | error
             "reconnection_status": "idle",        # idle | attempting | connected | failed
             "browser_launch_state": "idle",       # idle | launching | launched | crashed | failed | closed
@@ -406,6 +412,7 @@ class WhatsAppWebService:
             "pairing_phone": None,
             "connected_at": None,
             "last_checked_at": None,
+            "last_status_update_at": _utc_now(),
             "last_error": None,
             "last_error_category": "none",
             "last_error_retryable": False,
@@ -421,7 +428,7 @@ class WhatsAppWebService:
             "unofficial_notice": UNOFFICIAL_NOTICE,
             "events": [],
         }
-        self._add_event("info", "Gateway V33 initialized. WhatsApp session is currently disconnected.")
+        self._add_event("info", "Gateway V34 initialized. WhatsApp session is currently disconnected.")
 
     def _set_stage(self, stage: str, state: str, error_category: str = "none", retryable: bool = True, message: str = "") -> None:
         with self._lock:
@@ -458,9 +465,11 @@ class WhatsAppWebService:
                 self._state["auth_state"] = "unknown"
             new_auth = str(self._state.get("auth_state") or "unknown")
             self._state["state_seq"] = int(self._state.get("state_seq") or 0) + 1
+            now_ts = _utc_now()
             self._state["connected"] = conn_status == "connected" and new_auth == "connected"
             self._state["qr_code_available"] = bool(self._state.get("qr_data_url"))
-            self._state["last_checked_at"] = _utc_now()
+            self._state["last_checked_at"] = now_ts
+            self._state["last_status_update_at"] = now_ts
             self._state["session_has_data"] = self.session_dir.exists() and any(self.session_dir.iterdir())
             if (old_status != conn_status or old_auth != new_auth) and self._on_status_change:
                 changed = (
@@ -523,9 +532,12 @@ class WhatsAppWebService:
                 "whatsapp_connection_status": self._state.get("connection_status", "disconnected"),
                 "auth_state": self._state.get("auth_state", "disconnected"),
                 "state_seq": int(self._state.get("state_seq") or 0),
+                "state_epoch": self._state.get("state_epoch"),
+                "last_status_update_at": self._state.get("last_status_update_at"),
                 "auth_signals": dict(self._state.get("auth_signals") or {}),
                 "session_status": self._state.get("session_status", "inactive"),
                 "worker_alive": worker_alive,
+                "pending_commands": self._cmd_queue.qsize(),
                 "connect_in_flight": bool(self._connect_inflight),
                 "connect_attempts": int(self._state.get("connect_attempts") or 0),
                 "session_dir_writable": os.access(str(self.session_dir), os.W_OK) if self.session_dir.exists() else False,
@@ -540,7 +552,7 @@ class WhatsAppWebService:
 
     def is_connected(self) -> bool:
         with self._lock:
-            return self._state["connection_status"] == "connected"
+            return self._state["connection_status"] == "connected" and self._state.get("auth_state") == "connected"
 
     def _setting(self, key: str, default: str = "") -> str:
         try:
@@ -678,9 +690,25 @@ class WhatsAppWebService:
                 with self._lock:
                     self._connect_inflight = False
         else:
-            self._ensure_worker()
-            cmd = _Command(action="connect", payload={"force_new": bool(force_new)})
-            self._cmd_queue.put(cmd)
+            try:
+                self._ensure_worker()
+                cmd = _Command(action="connect", payload={"force_new": bool(force_new)})
+                self._cmd_queue.put(cmd)
+            except Exception as exc:
+                with self._lock:
+                    self._connect_inflight = False
+                err = redact_secrets(f"Failed to start WhatsApp worker thread: {exc}")
+                self._set_state(
+                    connection_status="error",
+                    auth_state="browser_error",
+                    session_status="error",
+                    reconnection_status="failed",
+                    browser_launch_state="failed",
+                    last_error=err,
+                    last_error_category="worker_start_failed",
+                    last_error_retryable=True,
+                )
+                self._add_event("error", err)
         return self.get_status(include_qr=True)
 
     def disconnect(self, clear_session: bool = False) -> dict[str, Any]:
@@ -981,13 +1009,15 @@ class WhatsAppWebService:
         auth_sync_warned = False
         qr_ever_shown = False
         missed_auth_checks = 0
+        auth_confirm_streak = 0
 
         def close_browser() -> None:
-            nonlocal context, page, pw, qr_ever_shown, auth_sync_started_at, auth_sync_warned, missed_auth_checks
+            nonlocal context, page, pw, qr_ever_shown, auth_sync_started_at, auth_sync_warned, missed_auth_checks, auth_confirm_streak
             qr_ever_shown = False
             auth_sync_started_at = None
             auth_sync_warned = False
             missed_auth_checks = 0
+            auth_confirm_streak = 0
             try:
                 if context is not None:
                     context.close()
@@ -1263,8 +1293,9 @@ class WhatsAppWebService:
                 return None
 
         def inspect_page() -> None:
-            nonlocal page, auth_sync_started_at, auth_sync_warned, qr_ever_shown, missed_auth_checks
+            nonlocal page, auth_sync_started_at, auth_sync_warned, qr_ever_shown, missed_auth_checks, auth_confirm_streak
             if page is None or page.is_closed():
+                auth_confirm_streak = 0
                 with self._lock:
                     was_active = self._state["connection_status"] not in ("disconnected", "error")
                 if was_active:
@@ -1292,6 +1323,7 @@ class WhatsAppWebService:
 
                 # 0. Network error page detected (never deletes valid session!)
                 if detected_auth == "network_error":
+                    auth_confirm_streak = 0
                     self._set_state(
                         connection_status="error",
                         auth_state="network_error",
@@ -1305,14 +1337,28 @@ class WhatsAppWebService:
                     self._set_stage("G_external_network", "failed", "network_unavailable", True, "Browser reported network error loading web.whatsapp.com.")
                     return
 
-                # 1. Strict multi-signal live authentication check (NO historical message count!)
+                # 1. Strict multi-signal live authentication check WITH stability confirmation
+                # V34: Require 2 consecutive positive observations before promoting to 'connected'.
                 if detected_auth == "connected":
+                    missed_auth_checks = 0
+                    auth_confirm_streak += 1
+                    with self._lock:
+                        was_connected = self._state["connection_status"] == "connected" and self._state.get("auth_state") == "connected"
+                        connected_at = self._state["connected_at"] or _utc_now()
+                    if not was_connected and auth_confirm_streak < 2:
+                        self._set_state(
+                            connection_status="authenticating",
+                            auth_state="syncing",
+                            session_status="pending_qr",
+                            reconnection_status="attempting",
+                            qr_data_url=None,
+                            auth_signals=sigs,
+                            last_error=None,
+                        )
+                        self._add_event("info", "Strong authenticated landmarks detected (1/2) — confirming stability before reporting connected...")
+                        return
                     auth_sync_started_at = None
                     auth_sync_warned = False
-                    missed_auth_checks = 0
-                    with self._lock:
-                        was_connected = self._state["connection_status"] == "connected"
-                        connected_at = self._state["connected_at"] or _utc_now()
                     self._set_state(
                         connection_status="connected",
                         auth_state="connected",
@@ -1329,11 +1375,14 @@ class WhatsAppWebService:
                         last_error_retryable=False,
                     )
                     if not was_connected:
-                        self._add_event("success", "Real WhatsApp Web session authenticated and connected.")
+                        self._add_event("success", "Real WhatsApp Web session authenticated and connected (stability verified).")
                     self._set_stage("J_whatsapp_auth_or_qr", "ok", "none", False, "Authenticated WhatsApp Web chat session verified.")
                     return
 
-                # 2. Check logged-out indicator (do not wipe profile automatically)
+                # Reset confirmation streak on any non-connected observation
+                auth_confirm_streak = 0
+
+                # 2. Check logged-out indicator (takes priority over weak chat-nav DOM; do not wipe profile)
                 if detected_auth == "logged_out":
                     self._set_state(
                         connection_status="session_expired",
@@ -2224,80 +2273,106 @@ class WhatsAppWebService:
                 pass
 
         # ---------- Worker Loop ----------
-        while not self._stop_event.is_set():
-            try:
-                cmd = self._cmd_queue.get(timeout=0.5)
-            except queue.Empty:
-                cmd = None
-
-            if cmd is not None:
+        try:
+            while not self._stop_event.is_set():
                 try:
-                    if cmd.action == "connect":
-                        try:
-                            open_browser(force_new=bool(cmd.payload.get("force_new")))
+                    cmd = self._cmd_queue.get(timeout=0.5)
+                except queue.Empty:
+                    cmd = None
+
+                if cmd is not None:
+                    try:
+                        if cmd.action == "connect":
+                            try:
+                                open_browser(force_new=bool(cmd.payload.get("force_new")))
+                                cmd.result = True
+                            finally:
+                                with self._lock:
+                                    self._connect_inflight = False
+                        elif cmd.action == "disconnect":
+                            close_browser()
+                            self._set_state(browser_launch_state="closed")
                             cmd.result = True
-                        finally:
-                            with self._lock:
-                                self._connect_inflight = False
-                    elif cmd.action == "disconnect":
-                        close_browser()
-                        self._set_state(browser_launch_state="closed")
-                        cmd.result = True
-                        cmd.event.set()
-                        return
-                    elif cmd.action == "heal":
-                        if page is not None and not page.is_closed():
-                            page.reload(wait_until="domcontentloaded", timeout=30000)
-                            time.sleep(1.5)
-                            inspect_page()
+                            cmd.event.set()
+                            return
+                        elif cmd.action == "heal":
+                            if page is not None and not page.is_closed():
+                                page.reload(wait_until="domcontentloaded", timeout=30000)
+                                time.sleep(1.5)
+                                inspect_page()
+                            else:
+                                open_browser(force_new=False)
+                            cmd.result = True
+                        elif cmd.action == "preview":
+                            cmd.result = page.screenshot(full_page=False, timeout=5000) if (page is not None and not page.is_closed()) else None
+                        elif cmd.action == "pairing_code":
+                            cmd.result = do_pairing_code(cmd.payload["phone"])
+                        elif cmd.action == "send_message":
+                            cmd.result = do_send_message(cmd.payload["recipient"], cmd.payload["message"])
+                        elif cmd.action == "send_document":
+                            cmd.result = do_send_document(
+                                cmd.payload["recipient"],
+                                cmd.payload["file_path"],
+                                cmd.payload["caption"],
+                                cmd.payload["filename"],
+                                cmd.payload["media_kind"],
+                            )
                         else:
-                            open_browser(force_new=False)
-                        cmd.result = True
-                    elif cmd.action == "preview":
-                        cmd.result = page.screenshot(full_page=False, timeout=5000) if (page is not None and not page.is_closed()) else None
-                    elif cmd.action == "pairing_code":
-                        cmd.result = do_pairing_code(cmd.payload["phone"])
-                    elif cmd.action == "send_message":
-                        cmd.result = do_send_message(cmd.payload["recipient"], cmd.payload["message"])
-                    elif cmd.action == "send_document":
-                        cmd.result = do_send_document(
-                            cmd.payload["recipient"],
-                            cmd.payload["file_path"],
-                            cmd.payload["caption"],
-                            cmd.payload["filename"],
-                            cmd.payload["media_kind"],
+                            cmd.error = f"Unknown action: {cmd.action}"
+                    except Exception as exc:
+                        safe_err = redact_secrets(str(exc))
+                        cmd.error = safe_err
+                        with self._lock:
+                            cur_cat = self._state.get("last_error_category") or "none"
+                        self._set_state(
+                            connection_status="error",
+                            auth_state="network_error" if cur_cat in ("network_unavailable", "dns_failed") else "browser_error",
+                            session_status="error",
+                            reconnection_status="failed",
+                            last_error=safe_err,
+                            last_error_category=cur_cat if cur_cat != "none" else "worker_error",
+                            last_error_retryable=True,
                         )
-                    else:
-                        cmd.error = f"Unknown action: {cmd.action}"
-                except Exception as exc:
-                    safe_err = redact_secrets(str(exc))
-                    cmd.error = safe_err
-                    with self._lock:
-                        cur_cat = self._state.get("last_error_category") or "none"
-                    self._set_state(
-                        connection_status="error",
-                        session_status="error",
-                        reconnection_status="failed",
-                        last_error=safe_err,
-                        last_error_category=cur_cat if cur_cat != "none" else "worker_error",
-                        last_error_retryable=True,
-                    )
-                    self._add_event("error", f"Worker error ({cmd.action}): {safe_err}")
-                finally:
-                    cmd.event.set()
+                        self._add_event("error", f"Worker error ({cmd.action}): {safe_err}")
+                    finally:
+                        cmd.event.set()
 
-            now = time.monotonic()
+                now = time.monotonic()
+                with self._lock:
+                    cur_st = self._state["connection_status"]
+                poll_interval = 1.0 if cur_st in ("starting", "launching", "browser_ready", "loading_whatsapp", "qr_ready", "authenticating", "pairing_ready") else 2.0
+                if context is not None and page is not None and (now - last_poll) >= poll_interval:
+                    last_poll = now
+                    inspect_page()
+                if cur_st == "connected" and context is not None and page is not None and (now - last_incoming_poll) >= 10.0:
+                    last_incoming_poll = now
+                    poll_incoming_chats()
+        except Exception as fatal_exc:
+            safe_err = redact_secrets(f"Worker crashed unexpectedly: {fatal_exc}")
+            self._set_state(
+                connection_status="error",
+                auth_state="browser_error",
+                session_status="error",
+                reconnection_status="failed",
+                browser_launch_state="crashed",
+                last_error=safe_err,
+                last_error_category="worker_crashed",
+                last_error_retryable=True,
+            )
+            self._add_event("error", safe_err)
+        finally:
             with self._lock:
-                cur_st = self._state["connection_status"]
-            poll_interval = 1.0 if cur_st in ("starting", "launching", "browser_ready", "loading_whatsapp", "qr_ready", "authenticating", "pairing_ready") else 2.0
-            if context is not None and page is not None and (now - last_poll) >= poll_interval:
-                last_poll = now
-                inspect_page()
-            if cur_st == "connected" and context is not None and page is not None and (now - last_incoming_poll) >= 10.0:
-                last_incoming_poll = now
-                poll_incoming_chats()
-
-        close_browser()
+                self._connect_inflight = False
+            close_browser()
+            # Never leave callers hanging forever on the command queue if the worker exits
+            while True:
+                try:
+                    pending = self._cmd_queue.get_nowait()
+                    if not pending.event.is_set():
+                        pending.error = pending.error or "WhatsApp worker exited before completing command."
+                        pending.event.set()
+                except queue.Empty:
+                    break
 
     # ---------- V27 Training Mode Helpers (Preserved) ----------
 
