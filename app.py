@@ -274,7 +274,11 @@ def main() -> None:
         c = ctx_ref.get("ctx")
         if c is not None:
             c.vault_unlocked = False
-            c.clear_all_memory_sessions()
+            if OPERATING_MODE == "cloud":
+                # Preserve valid unexpired cloud_sessions across graceful Render deploys/restarts!
+                c.clear_memory_cache_only()
+            else:
+                c.clear_all_memory_sessions()
         try:
             wa.shutdown()
         except Exception:

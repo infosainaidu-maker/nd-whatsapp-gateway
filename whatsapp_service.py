@@ -95,6 +95,28 @@ _STATUS_TO_AUTH_STATE: dict[str, str] = {
 }
 
 
+_AUTH_STATE_TO_STAGE: dict[str, str] = {
+    "disconnected": "DISCONNECTED",
+    "initializing": "AUTHENTICATING",
+    "loading": "AUTHENTICATING",
+    "qr_required": "WAITING_FOR_SCAN",
+    "qr_expired": "DISCONNECTED",
+    "qr_scanned": "AUTHENTICATING",
+    "authenticating": "AUTHENTICATING",
+    "syncing": "SYNCING",
+    "connected": "CONNECTED",
+    "logged_out": "DISCONNECTED",
+    "network_error": "ERROR",
+    "browser_error": "ERROR",
+    "unknown": "ERROR",
+}
+
+
+def auth_state_to_stage(auth_state: str | None) -> str:
+    """Return normalized 6-state auth_stage for dashboards and integrations."""
+    return _AUTH_STATE_TO_STAGE.get(str(auth_state or "disconnected"), "ERROR")
+
+
 def _get_playwright_version() -> str | None:
     try:
         import importlib.metadata as _md
@@ -399,6 +421,7 @@ class WhatsAppWebService:
         self._state: dict[str, Any] = {
             "connection_status": "disconnected",  # backward-compatible status
             "auth_state": "disconnected",         # V34 explicit 13-state auth detector value
+            "auth_stage": "DISCONNECTED",         # normalized stage: WAITING_FOR_SCAN|AUTHENTICATING|SYNCING|CONNECTED|DISCONNECTED|ERROR
             "state_seq": 1,                       # monotonic counter preventing stale frontend overwrites
             "state_epoch": self._state_epoch,     # resets client state_seq cleanly after process restart
             "session_status": "inactive",         # inactive | pending_qr | pending_pairing | active | expired | logged_out | error
@@ -464,6 +487,7 @@ class WhatsAppWebService:
             elif self._state["auth_state"] not in _AUTH_STATES:
                 self._state["auth_state"] = "unknown"
             new_auth = str(self._state.get("auth_state") or "unknown")
+            self._state["auth_stage"] = auth_state_to_stage(new_auth)
             self._state["state_seq"] = int(self._state.get("state_seq") or 0) + 1
             now_ts = _utc_now()
             self._state["connected"] = conn_status == "connected" and new_auth == "connected"
@@ -531,6 +555,7 @@ class WhatsAppWebService:
                 "whatsapp_navigation_status": nav_state,
                 "whatsapp_connection_status": self._state.get("connection_status", "disconnected"),
                 "auth_state": self._state.get("auth_state", "disconnected"),
+                "auth_stage": auth_state_to_stage(self._state.get("auth_state", "disconnected")),
                 "state_seq": int(self._state.get("state_seq") or 0),
                 "state_epoch": self._state.get("state_epoch"),
                 "last_status_update_at": self._state.get("last_status_update_at"),
@@ -848,12 +873,22 @@ class WhatsAppWebService:
                 {"recipient": recipient_digits, "message": message},
                 timeout=timeout + 15.0,
             )
+        except TimeoutError as exc:
+            return {
+                "ok": False,
+                "uncertain": True,
+                "status": "timeout",
+                "delivery_stage": "TIMEOUT",
+                "error_code": "timeout",
+                "error": redact_secrets(str(exc)),
+            }
         except Exception as exc:
             return {
                 "ok": False,
                 "status": "failed",
+                "delivery_stage": "FAILED",
                 "error_code": "send_failed",
-                "error": str(exc),
+                "error": redact_secrets(str(exc)),
             }
 
     def send_document(
@@ -934,15 +969,28 @@ class WhatsAppWebService:
                 },
                 timeout=timeout + PREVIEW_DEADLINE_SECONDS + CONFIRMATION_DEADLINE_SECONDS + 15.0,
             )
+        except TimeoutError as exc:
+            return {
+                "ok": False,
+                "uncertain": True,
+                "status": "timeout",
+                "delivery_stage": "TIMEOUT",
+                "error_code": "timeout",
+                "error": redact_secrets(str(exc)),
+                "filename": validated.filename,
+                "media_type": actual_kind,
+                "states": {"delivery_stage": "TIMEOUT", "file_selected": True, "send_attempted": False, "message_in_chat": False, "delivery_confirmed": False},
+            }
         except Exception as exc:
             return {
                 "ok": False,
                 "status": "failed",
+                "delivery_stage": "FAILED",
                 "error_code": "document_send_failed",
-                "error": str(exc),
+                "error": redact_secrets(str(exc)),
                 "filename": validated.filename,
                 "media_type": actual_kind,
-                "states": {"file_selected": True, "send_attempted": False, "message_in_chat": False, "delivery_confirmed": False},
+                "states": {"delivery_stage": "FAILED", "file_selected": True, "send_attempted": False, "message_in_chat": False, "delivery_confirmed": False},
             }
 
     def shutdown(self) -> None:
@@ -2098,9 +2146,11 @@ class WhatsAppWebService:
                     time.sleep(0.4)
 
                 if not preview_visible:
+                    states["delivery_stage"] = "TIMEOUT"
                     return {
                         "ok": False,
-                        "status": "failed",
+                        "status": "timeout",
+                        "delivery_stage": "TIMEOUT",
                         "error_code": "preview_timeout",
                         "error": f"Media preview did not appear for '{filename}' within {PREVIEW_DEADLINE_SECONDS}s.",
                         "filename": filename,
@@ -2109,6 +2159,7 @@ class WhatsAppWebService:
                         "diagnostic_screenshot": save_diag_screenshot(),
                     }
                 states["preview_loaded"] = True
+                states["delivery_stage"] = "UPLOADED"
 
                 # 4. Type optional caption in preview caption box
                 if caption:
@@ -2135,9 +2186,11 @@ class WhatsAppWebService:
                         break
                     time.sleep(0.4)
                 if not send_clicked:
+                    states["delivery_stage"] = "FAILED"
                     return {
                         "ok": False,
                         "status": "failed",
+                        "delivery_stage": "FAILED",
                         "error_code": "send_button_failed",
                         "error": f"Could not click Send button for '{filename}'.",
                         "filename": filename,
@@ -2146,35 +2199,32 @@ class WhatsAppWebService:
                         "diagnostic_screenshot": save_diag_screenshot(),
                     }
                 states["send_attempted"] = True
+                states["delivery_stage"] = "SENDING"
 
-                # 6. Wait for outgoing bubble confirmation (NEVER treat preview close alone as 'sent')
+                # 6. Wait for outgoing bubble confirmation (NEVER treat preview close alone as 'sent',
+                #    and NEVER blindly re-click Send while a large attachment is still uploading!)
                 confirm_deadline = time.monotonic() + CONFIRMATION_DEADLINE_SECONDS
-                retried = False
                 confirmed = False
                 preview_closed_after_send = False
-                start_confirm = time.monotonic()
 
                 while time.monotonic() < confirm_deadline:
                     if count_outgoing_bubbles() > before_cnt:
                         confirmed = True
                         break
-                    still_open = has_active_preview_overlay()
-                    if not still_open:
+                    if not has_active_preview_overlay():
                         preview_closed_after_send = True
-                    elif not retried and (time.monotonic() - start_confirm) > 12.0:
-                        # Single controlled retry ONLY if preview is STILL open
-                        retried = True
-                        click_preview_send()
                     time.sleep(0.5)
 
                 if confirmed:
                     states["message_in_chat"] = True
                     states["delivery_confirmed"] = True
+                    states["delivery_stage"] = "SENT"
                     sent_at = _utc_now()
                     self._add_event("success", f"Attachment '{filename}' sent and confirmed in chat to +{recipient}.")
                     return {
                         "ok": True,
                         "status": "sent",
+                        "delivery_stage": "SENT",
                         "sent_at": sent_at,
                         "filename": filename,
                         "media_type": media_kind,
@@ -2182,11 +2232,13 @@ class WhatsAppWebService:
                     }
 
                 if preview_closed_after_send:
+                    states["delivery_stage"] = "TIMEOUT"
                     self._add_event("warning", f"Preview closed for '{filename}' to +{recipient}, but outgoing bubble not confirmed.")
                     return {
                         "ok": False,
                         "uncertain": True,
                         "status": "sent_unconfirmed",
+                        "delivery_stage": "TIMEOUT",
                         "error_code": "sent_unconfirmed",
                         "error": "Media preview closed after Send, but no new outgoing message bubble was confirmed. Check WhatsApp chat before retrying.",
                         "filename": filename,
@@ -2195,11 +2247,14 @@ class WhatsAppWebService:
                         "diagnostic_screenshot": save_diag_screenshot(),
                     }
 
+                states["delivery_stage"] = "TIMEOUT"
                 return {
                     "ok": False,
-                    "status": "failed",
+                    "uncertain": True,
+                    "status": "timeout",
+                    "delivery_stage": "TIMEOUT",
                     "error_code": "document_not_sent",
-                    "error": f"Attachment '{filename}' was NOT confirmed as sent within verification window.",
+                    "error": f"Attachment '{filename}' confirmation timed out after Send was clicked. Check WhatsApp chat before retrying to avoid duplicates.",
                     "filename": filename,
                     "media_type": media_kind,
                     "states": states,

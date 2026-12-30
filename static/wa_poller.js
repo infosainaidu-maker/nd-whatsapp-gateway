@@ -1,10 +1,13 @@
 /* ND WhatsApp Gateway V34 — Reliable WhatsApp Status Polling Controller
  *
- * Strictly separates three independent concepts:
+ * Strictly separates ownership and ordering concepts:
  *   1. lifecycleToken  — incremented ONLY on start()/stop(); never by requests.
- *   2. requestSeq      — monotonic per-request counter; prevents older in-flight
+ *   2. activeRequest   — owned descriptor { token, reqSeq, controller } for the
+ *                        single current request; an older/stopped request can
+ *                        NEVER clear or mutate a newer lifecycle's state.
+ *   3. requestSeq      — monotonic per-request counter; prevents older in-flight
  *                        requests from overwriting newer applied responses.
- *   3. lastServerSeq   — highest valid backend wa.state_seq applied within the
+ *   4. lastServerSeq   — highest valid backend wa.state_seq applied within the
  *                        current backend state_epoch (resets if backend restarts).
  */
 (function (root, factory) {
@@ -67,11 +70,15 @@
     let lastConnStatus = null;
     let failCount = 0;
     let timerId = null;
-    let inFlight = false;
+    let activeRequest = null; // { token, reqSeq, controller }
     let running = false;
-    let activeController = null;
     let staleCount = 0;
+    let ignoredOldLifecycleCount = 0;
     let completedRequests = 0;
+
+    function isOwned(token, reqObj) {
+      return running && token === lifecycleToken && activeRequest === reqObj;
+    }
 
     function clearPendingTimer() {
       if (timerId !== null) {
@@ -104,18 +111,22 @@
         stop();
         return;
       }
-      if (inFlight) return;
+      if (activeRequest !== null) return;
 
-      inFlight = true;
       const myReqSeq = ++requestSeq;
       const ctrl = AbortCtor ? new AbortCtor() : null;
-      activeController = ctrl;
+      const reqObj = { token, reqSeq: myReqSeq, controller: ctrl };
+      activeRequest = reqObj;
       let nextDelay = idleDelayMs;
+      let shouldSchedule = false;
 
       try {
         const res = await fetchStatus({ signal: ctrl ? ctrl.signal : undefined, requestSeq: myReqSeq });
-        // Ignore only if polling lifecycle was stopped/restarted (NOT because myReqSeq changed!)
-        if (!running || token !== lifecycleToken) return;
+        // Strict ownership check: stale/stopped/restarted requests MUST NOT mutate state
+        if (!isOwned(token, reqObj)) {
+          ignoredOldLifecycleCount += 1;
+          return;
+        }
         completedRequests += 1;
 
         if (res && res.ok && res.data && res.data.whatsapp) {
@@ -160,30 +171,41 @@
             }
             nextDelay = computeDelay(wa);
           }
+          shouldSchedule = true;
         } else {
           const errReason = res && res.data && res.data.error;
-          if (errReason !== "cancelled") {
-            failCount += 1;
-            if (failCount >= failureThreshold) {
-              onTransientError(failCount, res ? res.data : { error: "poll_failed" });
-            }
-            nextDelay = computeErrorDelay();
+          if (errReason === "cancelled") {
+            return;
           }
+          failCount += 1;
+          if (failCount >= failureThreshold) {
+            onTransientError(failCount, res ? res.data : { error: "poll_failed" });
+          }
+          nextDelay = computeErrorDelay();
+          shouldSchedule = true;
         }
       } catch (err) {
-        if (!running || token !== lifecycleToken) return;
-        if (err && err.name === "AbortError") return;
+        if (!isOwned(token, reqObj)) {
+          ignoredOldLifecycleCount += 1;
+          return;
+        }
+        if (err && err.name === "AbortError") {
+          return;
+        }
         failCount += 1;
         if (failCount >= failureThreshold) {
           onTransientError(failCount, err);
         }
         nextDelay = computeErrorDelay();
+        shouldSchedule = true;
       } finally {
-        if (activeController === ctrl) activeController = null;
-        inFlight = false;
+        // CRITICAL: Only the request that currently owns activeRequest may clear it.
+        if (activeRequest === reqObj) {
+          activeRequest = null;
+        }
       }
 
-      if (running && token === lifecycleToken) {
+      if (shouldSchedule && running && token === lifecycleToken) {
         scheduleNext(token, nextDelay);
       }
     }
@@ -207,21 +229,22 @@
       lifecycleToken += 1;
       running = false;
       clearPendingTimer();
-      if (activeController) {
+      const prev = activeRequest;
+      activeRequest = null;
+      if (prev && prev.controller) {
         try {
-          activeController.abort();
+          prev.controller.abort();
         } catch (_e) {
           // Ignore abort errors
         }
-        activeController = null;
       }
-      inFlight = false;
     }
 
     function getDebugSnapshot() {
       return {
         running,
-        inFlight,
+        inFlight: activeRequest !== null,
+        activeReqSeq: activeRequest ? activeRequest.reqSeq : null,
         lifecycleToken,
         requestSeq,
         lastAppliedReqSeq,
@@ -230,6 +253,7 @@
         lastAuthState,
         failCount,
         staleCount,
+        ignoredOldLifecycleCount,
         completedRequests,
         hasPendingTimer: timerId !== null,
       };

@@ -692,11 +692,17 @@ class Database:
             return None
         if app_id:
             return self.query_one(
-                "SELECT * FROM messages WHERE idempotency_key = ? AND app_id = ? ORDER BY created_at DESC LIMIT 1",
+                "SELECT * FROM messages WHERE idempotency_key = ? AND app_id = ? "
+                "ORDER BY CASE status WHEN 'sent' THEN 0 WHEN 'sent_unconfirmed' THEN 1 "
+                "WHEN 'timeout' THEN 2 WHEN 'processing' THEN 3 WHEN 'queued' THEN 4 ELSE 5 END ASC, "
+                "created_at DESC, rowid DESC LIMIT 1",
                 (idempotency_key, app_id),
             )
         return self.query_one(
-            "SELECT * FROM messages WHERE idempotency_key = ? AND app_id IS NULL ORDER BY created_at DESC LIMIT 1",
+            "SELECT * FROM messages WHERE idempotency_key = ? AND app_id IS NULL "
+            "ORDER BY CASE status WHEN 'sent' THEN 0 WHEN 'sent_unconfirmed' THEN 1 "
+            "WHEN 'timeout' THEN 2 WHEN 'processing' THEN 3 WHEN 'queued' THEN 4 ELSE 5 END ASC, "
+            "created_at DESC, rowid DESC LIMIT 1",
             (idempotency_key,),
         )
 

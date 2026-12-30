@@ -201,3 +201,109 @@ test("temporary network errors back off without stopping polling or false discon
   assert.equal(clock.count(), 1);
   poller.stop();
 });
+
+test("lifecycle race: old pending request resolving after stop+start cannot clear new inFlight or mutate state", async () => {
+  const clock = makeFakeClock();
+  const seen = [];
+  const deferred = [];
+
+  const poller = createWaPoller({
+    fetchStatus: ({ signal, requestSeq }) =>
+      new Promise((resolve, reject) => {
+        deferred.push({ signal, requestSeq, resolve, reject });
+      }),
+    onState: (wa) => seen.push(`${wa.auth_state}:${wa.state_seq}`),
+    setTimeoutFn: clock.setTimeoutFn,
+    clearTimeoutFn: clock.clearTimeoutFn,
+  });
+
+  // 1. Start lifecycle 1 and launch request #1
+  poller.start();
+  const p1 = clock.runNext();
+  assert.equal(deferred.length, 1);
+  assert.equal(poller.getDebugSnapshot().inFlight, true);
+  assert.equal(poller.getDebugSnapshot().activeReqSeq, 1);
+
+  // 2. Stop polling while request #1 is STILL pending
+  poller.stop();
+  assert.equal(deferred[0].signal.aborted, true, "Old request signal must be aborted on stop()");
+  assert.equal(poller.getDebugSnapshot().inFlight, false);
+
+  // 3. Restart lifecycle 2 and launch request #2
+  poller.start();
+  const p2 = clock.runNext();
+  assert.equal(deferred.length, 2);
+  assert.equal(poller.getDebugSnapshot().inFlight, true);
+  assert.equal(poller.getDebugSnapshot().activeReqSeq, 2);
+
+  // 4. Old request #1 finally resolves AFTER lifecycle 2 started
+  deferred[0].resolve(makeResp({ connection_status: "qr_ready", auth_state: "qr_required", state_seq: 99, state_epoch: "ep1" }));
+  await p1;
+
+  // MUST NOT clear request #2's inFlight flag, MUST NOT apply stale UI update, MUST NOT schedule duplicate timer
+  const snapMid = poller.getDebugSnapshot();
+  assert.equal(snapMid.inFlight, true, "Old request finally block must NOT clear new lifecycle inFlight");
+  assert.equal(snapMid.activeReqSeq, 2, "Lifecycle 2 request ownership must remain intact");
+  assert.equal(snapMid.ignoredOldLifecycleCount, 1);
+  assert.deepEqual(seen, [], "Old request must NOT update UI for new lifecycle");
+  assert.equal(clock.count(), 0, "Old request must NOT schedule a duplicate timer");
+
+  // Attempt overlapping tick while request #2 is still running -> MUST be blocked (no duplicate request #3)
+  await poller._runTickForTest();
+  assert.equal(deferred.length, 2, "Duplicate request must NOT be created while request #2 is in flight");
+
+  // 5. Complete request #2 -> new lifecycle proceeds cleanly and schedules next poll
+  deferred[1].resolve(makeResp({ connection_status: "connected", auth_state: "connected", state_seq: 5, state_epoch: "ep1" }));
+  await p2;
+  assert.equal(poller.getDebugSnapshot().inFlight, false);
+  assert.deepEqual(seen, ["connected:5"]);
+  assert.equal(clock.count(), 1, "New lifecycle must schedule its next poll cleanly");
+  poller.stop();
+});
+
+test("lifecycle race: delayed abort/rejection from old request and repeated stop/start cycles stay clean", async () => {
+  const clock = makeFakeClock();
+  const seen = [];
+  const deferred = [];
+
+  const poller = createWaPoller({
+    fetchStatus: ({ signal, requestSeq }) =>
+      new Promise((resolve, reject) => {
+        deferred.push({ signal, requestSeq, resolve, reject });
+      }),
+    onState: (wa) => seen.push(`${wa.auth_state}:${wa.state_seq}`),
+    setTimeoutFn: clock.setTimeoutFn,
+    clearTimeoutFn: clock.clearTimeoutFn,
+  });
+
+  // Rapid stop/start cycles leaving multiple delayed requests pending
+  const promises = [];
+  for (let i = 0; i < 4; i++) {
+    poller.start();
+    promises.push(clock.runNext());
+    if (i < 3) poller.stop();
+  }
+  assert.equal(deferred.length, 4);
+  assert.equal(poller.getDebugSnapshot().activeReqSeq, 4);
+  assert.equal(poller.getDebugSnapshot().inFlight, true);
+
+  // Reject old requests with both AbortError and network TypeError
+  deferred[0].reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
+  deferred[1].reject(new TypeError("late network failure"));
+  deferred[2].resolve(makeResp({ connection_status: "error", auth_state: "browser_error", state_seq: 50, state_epoch: "ep1" }));
+  await Promise.all(promises.slice(0, 3));
+
+  assert.equal(poller.getDebugSnapshot().inFlight, true);
+  assert.equal(poller.getDebugSnapshot().activeReqSeq, 4);
+  assert.equal(poller.getDebugSnapshot().failCount, 0, "Old rejected requests must NOT increment new lifecycle failCount");
+  assert.deepEqual(seen, []);
+
+  // Resolve current request #4 cleanly
+  deferred[3].resolve(makeResp({ connection_status: "authenticating", auth_state: "syncing", state_seq: 1, state_epoch: "ep1" }));
+  await promises[3];
+  assert.equal(poller.getDebugSnapshot().inFlight, false);
+  assert.deepEqual(seen, ["syncing:1"]);
+  assert.equal(clock.count(), 1);
+  poller.stop();
+});
+

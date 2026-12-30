@@ -241,6 +241,18 @@ class GatewayContext:
                         return removed
             return removed
 
+    def clear_memory_cache_only(self) -> None:
+        """Clear ONLY in-memory session cache (preserves durable unexpired cloud_sessions across restarts)."""
+        with self._state_tx_lock:
+            with self._sess_lock:
+                self._sessions.clear()
+            if self.operating_mode == "cloud":
+                try:
+                    self._flush_pending_revocations_unlocked()
+                    self.db.purge_expired_cloud_sessions()
+                except Exception:
+                    pass
+
     def clear_all_memory_sessions(self, *, raise_on_error: bool = True) -> None:
         with self._state_tx_lock:
             with self._sess_lock:
@@ -603,7 +615,7 @@ def make_handler(ctx: GatewayContext):
             """Shared validated attachment engine for both Dashboard and API v1."""
             if idempotency_key:
                 existing = ctx.db.get_message_by_idempotency(idempotency_key, app_id=app_id)
-                if existing and existing.get("status") in ("sent", "sent_unconfirmed", "processing", "queued"):
+                if existing and existing.get("status") in ("sent", "sent_unconfirmed", "timeout", "processing", "queued"):
                     st = existing["status"]
                     http_code = 200 if st == "sent" else 202
                     return (
@@ -615,11 +627,12 @@ def make_handler(ctx: GatewayContext):
                             "to": existing["recipient"],
                             "filename": existing.get("reference_id") or filename,
                             "status": st,
+                            "delivery_stage": st.upper() if st != "sent_unconfirmed" else "TIMEOUT",
                             "sent_at": existing.get("sent_at"),
                             "message": (
                                 "Duplicate request prevented: returning existing message state."
-                                if st != "sent_unconfirmed"
-                                else "Previous send is unconfirmed in WhatsApp Web; check chat before retrying."
+                                if st not in ("sent_unconfirmed", "timeout")
+                                else "Previous send outcome is uncertain/timed out in WhatsApp Web; check chat before retrying."
                             ),
                         },
                         None if st == "sent" else st,
@@ -655,7 +668,7 @@ def make_handler(ctx: GatewayContext):
                 reference_id=ref,
                 idempotency_key=idempotency_key,
                 media_type=validated.media_kind,
-                state_details=json.dumps({"file_selected": True, "uploaded": True}),
+                state_details=json.dumps({"delivery_stage": "UPLOADING", "file_selected": True, "uploaded": False}),
             )
 
             tmp_dir, tmp_path = _stage_clean_temp_file(validated.filename, validated.data)
@@ -673,15 +686,17 @@ def make_handler(ctx: GatewayContext):
                     media_kind=validated.media_kind,
                 )
             finally:
-                delay = 15.0 if (send_res.get("ok") or send_res.get("status") == "sent_unconfirmed") else 3.0
+                keep_longer = bool(send_res.get("ok") or send_res.get("status") in ("sent_unconfirmed", "timeout"))
+                delay = 15.0 if keep_longer else 3.0
                 _cleanup_temp_dir_later(tmp_dir, delay_seconds=delay)
             print(
                 f"[ATTACHMENT] Result for '{validated.filename}': status={send_res.get('status')} "
-                f"error={send_res.get('error_code') or 'none'}"
+                f"stage={send_res.get('delivery_stage') or 'unknown'} error={send_res.get('error_code') or 'none'}"
             )
 
-            states = send_res.get("states") or {}
+            states = dict(send_res.get("states") or {})
             if send_res.get("ok") and send_res.get("status") == "sent":
+                states["delivery_stage"] = "SENT"
                 updated = ctx.db.update_message_status(
                     msg_rec["id"],
                     status="sent",
@@ -703,6 +718,7 @@ def make_handler(ctx: GatewayContext):
                     "message_id": updated["id"],
                     "to": updated["recipient"],
                     "status": "sent",
+                    "delivery_stage": "SENT",
                     "kind": validated.media_kind,
                     "filename": validated.filename,
                     "reference_id": ref,
@@ -718,6 +734,7 @@ def make_handler(ctx: GatewayContext):
                         "mime_type": validated.mime_type,
                         "size_bytes": validated.size_bytes,
                         "status": "sent",
+                        "delivery_stage": "SENT",
                         "sent_at": updated.get("sent_at"),
                         "states": states,
                         "message": updated,
@@ -725,11 +742,14 @@ def make_handler(ctx: GatewayContext):
                     None,
                 )
 
-            if send_res.get("status") == "sent_unconfirmed":
-                err_msg = send_res.get("error", "Send attempted but outgoing chat bubble not confirmed.")
+            if send_res.get("status") in ("sent_unconfirmed", "timeout"):
+                res_status = str(send_res.get("status"))
+                err_code = str(send_res.get("error_code") or res_status)
+                err_msg = send_res.get("error", "Send attempted or timed out before outgoing confirmation.")
+                states["delivery_stage"] = "TIMEOUT"
                 updated = ctx.db.update_message_status(
                     msg_rec["id"],
-                    status="sent_unconfirmed",
+                    status=res_status,
                     error_message=err_msg,
                     state_details=json.dumps(states),
                 ) or msg_rec
@@ -741,39 +761,42 @@ def make_handler(ctx: GatewayContext):
                     body=caption or f"[{body_prefix}: {validated.filename}]",
                     media_filename=validated.filename,
                     media_type=validated.media_kind,
-                    status="sent_unconfirmed",
+                    status=res_status,
                     event_ts=updated.get("created_at"),
                 )
                 ctx.dispatch_webhook_event("message.status", {
                     "message_id": updated["id"],
                     "to": updated["recipient"],
-                    "status": "sent_unconfirmed",
+                    "status": res_status,
+                    "delivery_stage": "TIMEOUT",
                     "kind": validated.media_kind,
                     "filename": validated.filename,
                     "reference_id": ref,
                 })
                 return (
-                    202,
+                    504 if res_status == "timeout" else 202,
                     {
                         "ok": False,
                         "uncertain": True,
-                        "error": "sent_unconfirmed",
-                        "error_code": "sent_unconfirmed",
+                        "error": err_code,
+                        "error_code": err_code,
                         "message": err_msg,
                         "message_id": updated["id"],
                         "to": updated["recipient"],
                         "filename": validated.filename,
                         "media_type": validated.media_kind,
-                        "status": "sent_unconfirmed",
+                        "status": res_status,
+                        "delivery_stage": "TIMEOUT",
                         "states": states,
                         "diagnostic_screenshot": send_res.get("diagnostic_screenshot"),
                         "record": updated,
                     },
-                    "sent_unconfirmed",
+                    err_code,
                 )
 
             err_code = send_res.get("error_code", "document_send_failed")
             err_msg = send_res.get("error", "Attachment delivery failed.")
+            states["delivery_stage"] = "FAILED"
             updated = ctx.db.update_message_status(
                 msg_rec["id"],
                 status="failed",
@@ -784,6 +807,7 @@ def make_handler(ctx: GatewayContext):
                 "message_id": updated["id"],
                 "to": updated["recipient"],
                 "status": "failed",
+                "delivery_stage": "FAILED",
                 "error_code": err_code,
                 "kind": validated.media_kind,
                 "filename": validated.filename,
@@ -801,6 +825,7 @@ def make_handler(ctx: GatewayContext):
                     "filename": validated.filename,
                     "media_type": validated.media_kind,
                     "status": "failed",
+                    "delivery_stage": "FAILED",
                     "states": states,
                     "diagnostic_screenshot": send_res.get("diagnostic_screenshot"),
                     "record": updated,

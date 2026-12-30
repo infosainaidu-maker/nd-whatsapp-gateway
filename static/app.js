@@ -1580,15 +1580,17 @@
         progLbl.classList.add("hidden");
         if (r.ok && r.data.status === "sent") {
           out.className = "alert alert-success";
-          out.textContent = `Attachment '${r.data.filename}' sent & verified in WhatsApp chat! (ID: ${r.data.message_id || ""})`;
+          out.textContent = `[SENT] Attachment '${r.data.filename}' sent & verified in WhatsApp chat! (ID: ${r.data.message_id || ""})`;
           toast("Attachment sent & verified!", "ok");
-        } else if (r.data && r.data.status === "sent_unconfirmed") {
+        } else if (r.data && (r.data.status === "sent_unconfirmed" || r.data.status === "timeout")) {
+          const stLbl = r.data.delivery_stage || r.data.status.toUpperCase();
           out.className = "alert alert-warning";
-          out.textContent = `UNCERTAIN (HTTP ${r.status}): ${r.data.message || "Preview closed after Send, but outgoing message bubble was not confirmed. Check WhatsApp chat before retrying."}`;
-          toast("Send unconfirmed — check WhatsApp chat.", "err");
+          out.textContent = `[${stLbl}] (HTTP ${r.status}): ${r.data.message || "Send outcome is uncertain/timed out. Check WhatsApp chat before retrying to avoid duplicates."}`;
+          toast("Send unconfirmed/timed out — check WhatsApp chat.", "err");
         } else {
+          const stLbl = (r.data && r.data.delivery_stage) || "FAILED";
           out.className = "alert alert-danger";
-          out.textContent = `HTTP ${r.status} (${r.data.error || r.data.error_code || "failed"}): ${r.data.message}`;
+          out.textContent = `[${stLbl}] HTTP ${r.status} (${r.data.error || r.data.error_code || "failed"}): ${r.data.message}`;
           toast("Attachment NOT sent — see error.", "err");
         }
       } catch (err) {

@@ -36,6 +36,7 @@ from vault_manager import EncryptedVault
 from whatsapp_service import (
     WhatsAppWebService,
     _get_playwright_version,
+    auth_state_to_stage,
     classify_auth_signals,
     detect_available_browser,
 )
@@ -532,6 +533,195 @@ class V34RealLocalBrowserTests(unittest.TestCase):
                 page.goto("data:text/html,<h1>V34_LOCAL_BROWSER_OK</h1>", wait_until="domcontentloaded", timeout=15000)
                 self.assertEqual(page.locator("h1").inner_text(), "V34_LOCAL_BROWSER_OK")
                 ctx.close()
+
+
+class V34TargetedRegressionTests(unittest.TestCase):
+    """Category 4: Regression tests for the exact V34 root-cause fixes."""
+
+    def test_12_auth_stage_normalized_mapping(self) -> None:
+        self.assertEqual(auth_state_to_stage("qr_required"), "WAITING_FOR_SCAN")
+        self.assertEqual(auth_state_to_stage("qr_scanned"), "AUTHENTICATING")
+        self.assertEqual(auth_state_to_stage("authenticating"), "AUTHENTICATING")
+        self.assertEqual(auth_state_to_stage("loading"), "AUTHENTICATING")
+        self.assertEqual(auth_state_to_stage("initializing"), "AUTHENTICATING")
+        self.assertEqual(auth_state_to_stage("syncing"), "SYNCING")
+        self.assertEqual(auth_state_to_stage("connected"), "CONNECTED")
+        self.assertEqual(auth_state_to_stage("qr_expired"), "DISCONNECTED")
+        self.assertEqual(auth_state_to_stage("logged_out"), "DISCONNECTED")
+        self.assertEqual(auth_state_to_stage("disconnected"), "DISCONNECTED")
+        self.assertEqual(auth_state_to_stage("network_error"), "ERROR")
+        self.assertEqual(auth_state_to_stage("browser_error"), "ERROR")
+        self.assertEqual(auth_state_to_stage("unknown"), "ERROR")
+        with tempfile.TemporaryDirectory() as td:
+            wa = WhatsAppWebService(session_dir=pathlib.Path(td))
+            wa._set_state(connection_status="qr_ready", qr_data_url="data:image/png;base64,AA==")
+            self.assertEqual(wa.get_status()["auth_stage"], "WAITING_FOR_SCAN")
+            wa._set_state(connection_status="authenticating", auth_state="syncing")
+            self.assertEqual(wa.get_status()["auth_stage"], "SYNCING")
+            wa._set_state(connection_status="connected", auth_state="connected")
+            self.assertEqual(wa.get_status()["auth_stage"], "CONNECTED")
+
+    def test_13_attachment_delivery_stages_timeout_and_idempotency(self) -> None:
+        class _ConfigurableWA(_FakeWA):
+            def __init__(self, session_dir: pathlib.Path) -> None:
+                super().__init__(session_dir)
+                self.next_doc_result: dict | None = None
+                self.doc_calls = 0
+
+            def send_document(self, phone: str, file_path: str, filename: str, caption: str = "", mime_type: str = "", **kwargs) -> dict:
+                self.doc_calls += 1
+                if self.next_doc_result is not None:
+                    return dict(self.next_doc_result)
+                return super().send_document(phone, file_path, filename, caption, mime_type, **kwargs)
+
+        with tempfile.TemporaryDirectory() as td:
+            vault = EncryptedVault.open_or_init(pathlib.Path(td), "TestOnlyPhrase!2026", allow_init=True)
+            db = Database(vault.runtime_dir / "nd_gateway.db")
+            wa = _ConfigurableWA(vault.runtime_dir / "wa_session")
+            ctx = GatewayContext(db=db, wa=wa, vault=vault, vault_unlocked=True, operating_mode="cloud")
+            port = _free_port()
+            srv = ThreadingHTTPServer(("127.0.0.1", port), make_handler(ctx))
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            base = f"http://127.0.0.1:{port}"
+            try:
+                _, _, hdrs = _http_req(base, "POST", "/api/admin/auth/cloud-login", body={"passphrase": "TestOnlyPhrase!2026"})
+                tok = hdrs["set-cookie"].split(";", 1)[0]
+                _, app_res, _ = _http_req(base, "POST", "/api/admin/applications", body={"name": "AttApp"}, headers={"Cookie": tok})
+                app_id = app_res["application"]["id"]
+                _, key_res, _ = _http_req(base, "POST", "/api/admin/keys", body={"app_id": app_id, "name": "AttKey"}, headers={"Cookie": tok})
+                api_hdr = {"Authorization": f"Bearer {key_res['plain_api_key']}"}
+                pdf_b64 = base64.b64encode(b"%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n").decode("ascii")
+
+                # 1. Timeout returns HTTP 504, delivery_stage=TIMEOUT, and blocks duplicate retries!
+                wa.next_doc_result = {
+                    "ok": False,
+                    "uncertain": True,
+                    "status": "timeout",
+                    "delivery_stage": "TIMEOUT",
+                    "error_code": "document_not_sent",
+                    "error": "Timed out awaiting confirmation",
+                    "states": {"file_selected": True, "file_attached": True, "preview_loaded": True, "send_attempted": True, "delivery_stage": "TIMEOUT"},
+                }
+                st_to, d_to, _ = _http_req(
+                    base,
+                    "POST",
+                    "/api/v1/documents/send",
+                    body={"to": "919999999999", "filename": "t.pdf", "mime_type": "application/pdf", "file_base64": pdf_b64, "idempotency_key": "idem-to-1"},
+                    headers=api_hdr,
+                )
+                self.assertEqual(st_to, 504)
+                self.assertEqual(d_to["delivery_stage"], "TIMEOUT")
+                self.assertEqual(d_to["status"], "timeout")
+                self.assertEqual(wa.doc_calls, 1)
+
+                # Retry with same idempotency key MUST be blocked (no duplicate send!)
+                st_dup, d_dup, _ = _http_req(
+                    base,
+                    "POST",
+                    "/api/v1/documents/send",
+                    body={"to": "919999999999", "filename": "t.pdf", "mime_type": "application/pdf", "file_base64": pdf_b64, "idempotency_key": "idem-to-1"},
+                    headers=api_hdr,
+                )
+                self.assertEqual(st_dup, 202)
+                self.assertTrue(d_dup.get("duplicate_prevented"))
+                self.assertEqual(wa.doc_calls, 1)
+
+                # 2. Definitive failure returns HTTP 502 FAILED, and retry IS permitted once fixed
+                wa.next_doc_result = {
+                    "ok": False,
+                    "status": "failed",
+                    "delivery_stage": "FAILED",
+                    "error_code": "send_button_failed",
+                    "error": "Button not clickable",
+                    "states": {"file_selected": True, "send_attempted": False, "delivery_stage": "FAILED"},
+                }
+                st_f, d_f, _ = _http_req(
+                    base,
+                    "POST",
+                    "/api/v1/documents/send",
+                    body={"to": "919999999999", "filename": "f.pdf", "mime_type": "application/pdf", "file_base64": pdf_b64, "idempotency_key": "idem-fail-1"},
+                    headers=api_hdr,
+                )
+                self.assertEqual(st_f, 502)
+                self.assertEqual(d_f["delivery_stage"], "FAILED")
+                self.assertEqual(wa.doc_calls, 2)
+
+                wa.next_doc_result = None  # recovers to confirmed SENT
+                st_ok, d_ok, _ = _http_req(
+                    base,
+                    "POST",
+                    "/api/v1/documents/send",
+                    body={"to": "919999999999", "filename": "f.pdf", "mime_type": "application/pdf", "file_base64": pdf_b64, "idempotency_key": "idem-fail-1"},
+                    headers=api_hdr,
+                )
+                self.assertEqual(st_ok, 200)
+                self.assertEqual(d_ok["delivery_stage"], "SENT")
+                self.assertEqual(wa.doc_calls, 3)
+
+                # Verify DB history recorded accurate final states AND 3rd attempt with same key is blocked!
+                row_to = db.get_message_by_idempotency("idem-to-1", app_id=app_id)
+                self.assertEqual(row_to["status"], "timeout")
+                row_ok = db.get_message_by_idempotency("idem-fail-1", app_id=app_id)
+                self.assertEqual(row_ok["status"], "sent")
+                st_dup2, d_dup2, _ = _http_req(
+                    base,
+                    "POST",
+                    "/api/v1/documents/send",
+                    body={"to": "919999999999", "filename": "f.pdf", "mime_type": "application/pdf", "file_base64": pdf_b64, "idempotency_key": "idem-fail-1"},
+                    headers=api_hdr,
+                )
+                self.assertEqual(st_dup2, 200)
+                self.assertTrue(d_dup2.get("duplicate_prevented"))
+                self.assertEqual(wa.doc_calls, 3)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                db.close()
+                vault.lock(save=False)
+
+    def test_14_cloud_shutdown_preserves_valid_sessions_and_local_clears(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = pathlib.Path(td)
+            vault = EncryptedVault.open_or_init(p, "TestOnlyPhrase!2026", allow_init=True)
+            db = Database(vault.runtime_dir / "nd_gateway.db")
+            ctx = GatewayContext(db=db, wa=_FakeWA(vault.runtime_dir / "wa_session"), vault=vault, vault_unlocked=True, operating_mode="cloud")
+            raw_tok = ctx.create_memory_session("ua", "127.0.0.1")
+            # Simulate graceful Render SIGTERM shutdown using clear_memory_cache_only()
+            ctx.clear_memory_cache_only()
+            self.assertEqual(len(ctx._sessions), 0)
+            db.close()
+            vault.lock(save=True)
+
+            # Reopen vault (simulating container restart): cloud session MUST still be valid!
+            v2 = EncryptedVault.open_or_init(p, "TestOnlyPhrase!2026", allow_init=False)
+            db2 = Database(v2.runtime_dir / "nd_gateway.db")
+            ctx2 = GatewayContext(db=db2, wa=_FakeWA(v2.runtime_dir / "wa_session"), vault=v2, vault_unlocked=True, operating_mode="cloud")
+            try:
+                self.assertIsNotNone(ctx2.get_memory_session(raw_tok))
+            finally:
+                db2.close()
+                v2.lock(save=False)
+
+            # Verify local mode clears everything
+            ctx_local = GatewayContext(db=db2 if False else Database(pathlib.Path(td) / "loc.db"), wa=_FakeWA(pathlib.Path(td)), vault=None, vault_unlocked=True, operating_mode="local")
+            ltok = ctx_local.create_memory_session("ua", "127.0.0.1")
+            ctx_local.clear_all_memory_sessions()
+            self.assertIsNone(ctx_local.get_memory_session(ltok))
+            ctx_local.db.close()
+
+    def test_15_send_document_timeout_returns_timeout_stage(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = pathlib.Path(td)
+            pdf_file = p / "sample.pdf"
+            pdf_file.write_bytes(b"%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n")
+            wa = WhatsAppWebService(session_dir=p)
+            wa._set_state(connection_status="connected", auth_state="connected")
+            wa._dispatch = lambda *a, **kw: (_ for _ in ()).throw(TimeoutError("worker timed out"))  # type: ignore[method-assign]
+            res = wa.send_document("919999999999", str(pdf_file), caption="test", filename="sample.pdf")
+            self.assertFalse(res["ok"])
+            self.assertTrue(res.get("uncertain"))
+            self.assertEqual(res["status"], "timeout")
+            self.assertEqual(res["delivery_stage"], "TIMEOUT")
 
 
 if __name__ == "__main__":
