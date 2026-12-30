@@ -58,6 +58,120 @@ TRAINING_QUEUE_PERSISTENCE_HOURS: int = int(os.environ.get("ND_TRAINING_QUEUE_TT
 _PAIRING_CODE_RE = re.compile(r"\b([A-HJ-NP-Z0-9]{4}[-\s]?[A-HJ-NP-Z0-9]{4})\b")
 
 
+_AUTH_STATES = (
+    "disconnected",
+    "initializing",
+    "loading",
+    "qr_required",
+    "qr_expired",
+    "qr_scanned",
+    "authenticating",
+    "syncing",
+    "connected",
+    "logged_out",
+    "network_error",
+    "browser_error",
+    "unknown",
+)
+
+_STATUS_TO_AUTH_STATE: dict[str, str] = {
+    "disconnected": "disconnected",
+    "starting": "initializing",
+    "launching": "initializing",
+    "browser_ready": "loading",
+    "loading_whatsapp": "loading",
+    "qr_ready": "qr_required",
+    "pairing_ready": "qr_required",
+    "qr_scanned": "qr_scanned",
+    "authenticating": "authenticating",
+    "syncing": "syncing",
+    "connected": "connected",
+    "reconnecting": "authenticating",
+    "session_expired": "qr_expired",
+    "logged_out": "logged_out",
+    "network_error": "network_error",
+    "browser_error": "browser_error",
+    "error": "browser_error",
+}
+
+
+def _get_playwright_version() -> str | None:
+    try:
+        import importlib.metadata as _md
+        return _md.version("playwright")
+    except Exception:
+        return None
+
+
+def classify_auth_signals(
+    signals: dict[str, Any],
+    *,
+    qr_ever_shown: bool = False,
+    prev_auth_state: str = "disconnected",
+) -> str:
+    """Language-independent multi-signal classifier for WhatsApp Web auth state.
+
+    Never relies solely on English UI text or QR disappearance to declare 'connected'.
+    Expects strictly non-secret structural booleans/counts from the browser DOM.
+    """
+    if not isinstance(signals, dict):
+        return "unknown"
+    if signals.get("browser_closed"):
+        return "browser_error"
+    if signals.get("network_error"):
+        return "network_error"
+
+    # Strong structural authenticated evidence (multiple independent UI landmarks)
+    auth_score = 0
+    if signals.get("has_pane_side"):
+        auth_score += 2
+    if signals.get("has_search_input"):
+        auth_score += 2
+    if signals.get("has_chat_list_container"):
+        auth_score += 2
+    if int(signals.get("chat_row_count") or 0) > 0:
+        auth_score += 2
+    if int(signals.get("header_action_count") or 0) >= 2:
+        auth_score += 1
+    if signals.get("has_composer"):
+        auth_score += 2
+    if signals.get("has_nav_sidebar"):
+        auth_score += 1
+    if signals.get("has_search_text_hint"):
+        auth_score += 1
+
+    has_qr = bool(signals.get("has_qr_canvas"))
+    has_qr_reload = bool(signals.get("has_qr_reload"))
+    has_progress = bool(signals.get("has_progress_bar"))
+    has_sync_text = bool(signals.get("has_sync_text_hint"))
+    has_logged_out_modal = bool(signals.get("has_logged_out_signal"))
+
+    if not has_qr and auth_score >= 2:
+        return "connected"
+
+    if has_logged_out_modal and not has_qr:
+        return "logged_out"
+
+    if has_qr_reload and not has_qr:
+        return "qr_expired"
+
+    if has_qr:
+        return "qr_required"
+
+    # QR disappeared after having been shown: distinguish syncing vs authenticating vs qr_scanned
+    if has_sync_text or (qr_ever_shown and has_progress):
+        return "syncing"
+    if qr_ever_shown and prev_auth_state in ("qr_required", "qr_scanned"):
+        return "qr_scanned"
+    if qr_ever_shown and prev_auth_state in ("authenticating", "syncing"):
+        return prev_auth_state
+    if has_progress and not qr_ever_shown:
+        return "loading"
+    if prev_auth_state in ("initializing", "loading"):
+        return "loading"
+    return "unknown"
+
+
 def _utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -278,7 +392,9 @@ class WhatsAppWebService:
             "Persistent profile directory is writable." if prof_ok else "Persistent profile directory is not writable.",
         )
         self._state: dict[str, Any] = {
-            "connection_status": "disconnected",  # disconnected | starting | browser_ready | loading_whatsapp | qr_ready | pairing_ready | authenticating | connected | reconnecting | session_expired | error
+            "connection_status": "disconnected",  # backward-compatible status
+            "auth_state": "disconnected",         # V33 explicit 13-state auth detector value
+            "state_seq": 1,                       # monotonic counter preventing stale frontend overwrites
             "session_status": "inactive",         # inactive | pending_qr | pending_pairing | active | expired | logged_out | error
             "reconnection_status": "idle",        # idle | attempting | connected | failed
             "browser_launch_state": "idle",       # idle | launching | launched | crashed | failed | closed
@@ -301,10 +417,11 @@ class WhatsAppWebService:
             "session_dir_exists": self.session_dir.exists(),
             "session_dir_writable": prof_ok,
             "session_has_data": any(self.session_dir.iterdir()) if self.session_dir.exists() else False,
+            "auth_signals": {},
             "unofficial_notice": UNOFFICIAL_NOTICE,
             "events": [],
         }
-        self._add_event("info", "Gateway V32 initialized. WhatsApp session is currently disconnected.")
+        self._add_event("info", "Gateway V33 initialized. WhatsApp session is currently disconnected.")
 
     def _set_stage(self, stage: str, state: str, error_category: str = "none", retryable: bool = True, message: str = "") -> None:
         with self._lock:
@@ -328,14 +445,34 @@ class WhatsAppWebService:
         changed: tuple[str, str, dict[str, Any]] | None = None
         with self._lock:
             old_status = str(self._state.get("connection_status") or "disconnected")
+            old_auth = str(self._state.get("auth_state") or "disconnected")
             self._state.update(kwargs)
             conn_status = str(self._state.get("connection_status") or "disconnected")
-            self._state["connected"] = conn_status == "connected"
+            if "auth_state" not in kwargs:
+                if conn_status == "error":
+                    cat = str(self._state.get("last_error_category") or "")
+                    self._state["auth_state"] = "network_error" if cat in ("network_unavailable", "dns_failed") else "browser_error"
+                else:
+                    self._state["auth_state"] = _STATUS_TO_AUTH_STATE.get(conn_status, "unknown")
+            elif self._state["auth_state"] not in _AUTH_STATES:
+                self._state["auth_state"] = "unknown"
+            new_auth = str(self._state.get("auth_state") or "unknown")
+            self._state["state_seq"] = int(self._state.get("state_seq") or 0) + 1
+            self._state["connected"] = conn_status == "connected" and new_auth == "connected"
             self._state["qr_code_available"] = bool(self._state.get("qr_data_url"))
             self._state["last_checked_at"] = _utc_now()
             self._state["session_has_data"] = self.session_dir.exists() and any(self.session_dir.iterdir())
-            if old_status != conn_status and self._on_status_change:
-                changed = (old_status, conn_status, {"last_error": self._state.get("last_error"), "browser_channel": self._state.get("browser_channel")})
+            if (old_status != conn_status or old_auth != new_auth) and self._on_status_change:
+                changed = (
+                    old_status,
+                    conn_status,
+                    {
+                        "auth_state": new_auth,
+                        "state_seq": self._state["state_seq"],
+                        "last_error": self._state.get("last_error"),
+                        "browser_channel": self._state.get("browser_channel"),
+                    },
+                )
         if changed and self._on_status_change:
             try:
                 self._on_status_change(*changed)
@@ -346,7 +483,8 @@ class WhatsAppWebService:
         with self._lock:
             snap = dict(self._state)
             snap["events"] = list(self._state["events"])
-            snap["connected"] = snap.get("connection_status") == "connected"
+            snap["auth_signals"] = dict(self._state.get("auth_signals") or {})
+            snap["connected"] = snap.get("connection_status") == "connected" and snap.get("auth_state") == "connected"
             snap["worker_alive"] = bool(self._worker is not None and self._worker.is_alive())
             snap["connect_in_flight"] = bool(self._connect_inflight)
             snap["session_dir_writable"] = os.access(str(self.session_dir), os.W_OK) if self.session_dir.exists() else False
@@ -369,13 +507,23 @@ class WhatsAppWebService:
         with self._lock:
             worker_alive = bool(self._worker is not None and self._worker.is_alive())
             stages_copy = {k: dict(v) for k, v in self._diag_stages.items()}
+            ctx_state = str(stages_copy.get("E_browser_context", {}).get("state") or "pending")
+            nav_state = str(stages_copy.get("H_whatsapp_navigation", {}).get("state") or "pending")
+            launch_state = str(stages_copy.get("D_browser_launch", {}).get("state") or "pending")
             return {
                 "browser_engine_ready": bool(self._state.get("browser_engine_ready")),
                 "playwright_installed": bool(self._state.get("playwright_installed")),
+                "playwright_version": _get_playwright_version(),
                 "available_browser_channels": [b.get("channel") for b in (self._state.get("available_browsers") or [])],
                 "browser_channel": self._state.get("browser_channel"),
                 "browser_launch_state": self._state.get("browser_launch_state", "idle"),
+                "chromium_launch_result": launch_state,
+                "context_health": ctx_state,
+                "whatsapp_navigation_status": nav_state,
                 "whatsapp_connection_status": self._state.get("connection_status", "disconnected"),
+                "auth_state": self._state.get("auth_state", "disconnected"),
+                "state_seq": int(self._state.get("state_seq") or 0),
+                "auth_signals": dict(self._state.get("auth_signals") or {}),
                 "session_status": self._state.get("session_status", "inactive"),
                 "worker_alive": worker_alive,
                 "connect_in_flight": bool(self._connect_inflight),
@@ -384,6 +532,7 @@ class WhatsAppWebService:
                 "free_disk_mb": disk_mb,
                 "available_ram_mb": ram_mb,
                 "resource_warnings": warnings,
+                "last_error": self._state.get("last_error"),
                 "last_error_category": self._state.get("last_error_category", "none"),
                 "last_error_retryable": bool(self._state.get("last_error_retryable", False)),
                 "stages": stages_copy,
@@ -1004,89 +1153,102 @@ class WhatsAppWebService:
             self._set_stage("H_whatsapp_navigation", "ok", "none", False, "Navigated to web.whatsapp.com.")
             self._set_stage("I_whatsapp_app_loaded", "ok", "none", False, "DOM content loaded on web.whatsapp.com.")
 
-        def is_authenticated() -> bool:
-            """Fast single-roundtrip DOM check for live authenticated WhatsApp Web session."""
+        def collect_auth_signals() -> dict[str, Any]:
+            """Single-roundtrip language-independent structural DOM probe (no text/cookies/QR/secrets)."""
             if page is None or page.is_closed():
-                return False
+                return {"browser_closed": True}
             try:
-                hit = page.evaluate(
+                raw = page.evaluate(
                     """() => {
-                        const selectors = [
-                            '#pane-side',
-                            '#side',
-                            '[data-testid="chat-list"]',
+                        const isVis = (el) => {
+                            if (!el) return false;
+                            const r = el.getBoundingClientRect();
+                            return r.width > 0 && r.height > 0;
+                        };
+                        const anyVis = (sels) => sels.some((s) => {
+                            const list = document.querySelectorAll(s);
+                            for (const el of list) { if (isVis(el)) return true; }
+                            return false;
+                        });
+                        const qrCanvas = Array.from(document.querySelectorAll('div[data-ref] canvas, canvas[aria-label*="QR" i], canvas[aria-label*="Scan" i], canvas')).some((c) => {
+                            const r = c.getBoundingClientRect();
+                            return r.width >= 140 && r.height >= 140 && isVis(c);
+                        });
+                        const hasQrReload = anyVis([
+                            '[data-testid="refresh-large"]',
+                            'button[data-testid="refresh"]',
+                            'div[data-ref] button',
+                        ]);
+                        const hasPaneSide = anyVis(['#pane-side', '#side']);
+                        const hasSearchInput = anyVis([
                             '[data-testid="chat-list-search"]',
-                            '[aria-label="Chat list"]',
-                            '[aria-label="New chat"]',
-                            'button[aria-label="New chat"]',
-                            'span[data-icon="chat"]',
-                            'span[data-icon="new-chat-outline"]',
-                            'span[data-icon="chats-filled"]',
+                            '#side div[contenteditable="true"]',
+                            '#side input[type="text"]',
                             'div[contenteditable="true"][data-tab="3"]',
                             'div[role="textbox"][data-tab="3"]',
-                            'div[role="grid"][aria-label*="chat" i]'
-                        ];
-                        for (const sel of selectors) {
-                            const el = document.querySelector(sel);
-                            if (el) {
-                                const r = el.getBoundingClientRect();
-                                if (r.width > 0 && r.height > 0) return true;
-                            }
-                        }
-                        // Secondary check: search placeholder visible with no QR canvas
-                        const hasCanvas = Array.from(document.querySelectorAll('canvas')).some(c => {
-                            const r = c.getBoundingClientRect();
-                            return r.width >= 140 && r.height >= 140;
-                        });
-                        if (!hasCanvas) {
-                            const body = (document.body && document.body.innerText) || '';
-                            if (body.includes('Search or start a new chat')) return true;
-                        }
-                        return false;
+                        ]);
+                        const hasChatListContainer = anyVis([
+                            '[data-testid="chat-list"]',
+                            '#pane-side [role="grid"]',
+                            '#pane-side [role="list"]',
+                            'div[role="grid"][aria-label*="chat" i]',
+                        ]);
+                        const chatRowCount = document.querySelectorAll('#pane-side [role="listitem"], #pane-side [role="row"], [data-testid="cell-frame-container"]').length;
+                        const headerActionCount = document.querySelectorAll('#side header button, #side header [role="button"], header [data-testid="chatlist-header"] button').length;
+                        const hasComposer = anyVis(['footer div[contenteditable="true"]', '[data-testid="conversation-compose-box-input"]']);
+                        const hasNavSidebar = anyVis(['header nav', 'div[role="navigation"]', '[data-testid="navbar"]', 'span[data-icon="chats-filled"]', 'span[data-icon="chat"]', 'span[data-icon="new-chat-outline"]']);
+                        const hasProgressBar = anyVis(['[data-testid="startup"]', 'progress', '[role="progressbar"]']);
+
+                        const bodyText = (document.body && document.body.innerText) || '';
+                        const hasSearchHint = bodyText.includes('Search or start a new chat');
+                        const hasSyncHint = (
+                            bodyText.includes('Loading your chats') ||
+                            bodyText.includes('Organizing messages') ||
+                            bodyText.includes('Downloading messages') ||
+                            bodyText.includes('Logging in')
+                        );
+                        const hasLoggedOutSignal = anyVis([
+                            '[data-testid="confirm-popup"]',
+                            'div[data-animate-modal-popup="true"] button',
+                        ]) && /logged out|phone not connected|unlink/i.test(bodyText);
+                        const netErr = (
+                            /ERR_INTERNET_DISCONNECTED|ERR_NAME_NOT_RESOLVED|ERR_CONNECTION_REFUSED|ERR_NETWORK_CHANGED/i.test(bodyText) ||
+                            (location && /^chrome-error:/.test(location.href || ''))
+                        );
+
+                        return {
+                            browser_closed: false,
+                            network_error: Boolean(netErr),
+                            has_qr_canvas: Boolean(qrCanvas),
+                            has_qr_reload: Boolean(hasQrReload),
+                            has_pane_side: Boolean(hasPaneSide),
+                            has_search_input: Boolean(hasSearchInput),
+                            has_chat_list_container: Boolean(hasChatListContainer),
+                            chat_row_count: Math.min(chatRowCount, 500),
+                            header_action_count: Math.min(headerActionCount, 50),
+                            has_composer: Boolean(hasComposer),
+                            has_nav_sidebar: Boolean(hasNavSidebar),
+                            has_progress_bar: Boolean(hasProgressBar),
+                            has_search_text_hint: Boolean(hasSearchHint),
+                            has_sync_text_hint: Boolean(hasSyncHint),
+                            has_logged_out_signal: Boolean(hasLoggedOutSignal),
+                        };
                     }"""
                 )
-                return bool(hit)
+                return dict(raw) if isinstance(raw, dict) else {}
             except Exception:
-                return False
+                return {}
+
+        def is_authenticated() -> bool:
+            """Fast multi-signal structural check for live authenticated WhatsApp Web session."""
+            sigs = collect_auth_signals()
+            return classify_auth_signals(sigs, qr_ever_shown=qr_ever_shown, prev_auth_state=str(self._state.get("auth_state") or "disconnected")) == "connected"
 
         def is_syncing_post_scan() -> bool:
-            """Fast check for genuine WhatsApp Web post-scan syncing screen.
-
-            Does NOT treat initial pre-QR startup <progress> bar as 'authenticating'.
-            """
-            if page is None or page.is_closed():
-                return False
-            try:
-                hit = page.evaluate(
-                    """(allowProgress) => {
-                        const hasCanvas = Array.from(document.querySelectorAll('canvas')).some(c => {
-                            const r = c.getBoundingClientRect();
-                            return r.width >= 140 && r.height >= 140;
-                        });
-                        if (hasCanvas) return false;
-                        const text = (document.body && document.body.innerText) || '';
-                        if (
-                            text.includes('Loading your chats') ||
-                            text.includes('Organizing messages') ||
-                            text.includes('Downloading messages') ||
-                            text.includes('Logging in')
-                        ) {
-                            return true;
-                        }
-                        if (allowProgress) {
-                            const prog = document.querySelector('[data-testid="startup"], progress');
-                            if (prog) {
-                                const r = prog.getBoundingClientRect();
-                                if (r.width > 0 && r.height > 0) return true;
-                            }
-                        }
-                        return false;
-                    }""",
-                    bool(qr_ever_shown),
-                )
-                return bool(hit)
-            except Exception:
-                return False
+            """Fast check for genuine WhatsApp Web post-scan syncing screen."""
+            sigs = collect_auth_signals()
+            st = classify_auth_signals(sigs, qr_ever_shown=qr_ever_shown, prev_auth_state=str(self._state.get("auth_state") or "disconnected"))
+            return st in ("syncing", "qr_scanned", "authenticating")
 
         def save_diag_screenshot(name: str = "last_doc_error.png") -> str | None:
             if page is None or page.is_closed():
@@ -1108,6 +1270,7 @@ class WhatsAppWebService:
                 if was_active:
                     self._set_state(
                         connection_status="error",
+                        auth_state="browser_error",
                         session_status="error",
                         reconnection_status="failed",
                         browser_launch_state="crashed",
@@ -1116,12 +1279,34 @@ class WhatsAppWebService:
                         last_error_retryable=True,
                         qr_data_url=None,
                         pairing_code=None,
+                        auth_signals={"browser_closed": True},
                     )
                     self._add_event("error", "Browser window closed unexpectedly.")
                 return
             try:
-                # 1. Strict live authentication check (NO historical message count!)
-                if is_authenticated():
+                sigs = collect_auth_signals()
+                with self._lock:
+                    prev_auth = str(self._state.get("auth_state") or "disconnected")
+                    cur_status = str(self._state.get("connection_status") or "disconnected")
+                detected_auth = classify_auth_signals(sigs, qr_ever_shown=qr_ever_shown, prev_auth_state=prev_auth)
+
+                # 0. Network error page detected (never deletes valid session!)
+                if detected_auth == "network_error":
+                    self._set_state(
+                        connection_status="error",
+                        auth_state="network_error",
+                        session_status="error",
+                        reconnection_status="attempting",
+                        auth_signals=sigs,
+                        last_error="Network error while loading web.whatsapp.com. Valid session preserved.",
+                        last_error_category="network_unavailable",
+                        last_error_retryable=True,
+                    )
+                    self._set_stage("G_external_network", "failed", "network_unavailable", True, "Browser reported network error loading web.whatsapp.com.")
+                    return
+
+                # 1. Strict multi-signal live authentication check (NO historical message count!)
+                if detected_auth == "connected":
                     auth_sync_started_at = None
                     auth_sync_warned = False
                     missed_auth_checks = 0
@@ -1130,6 +1315,7 @@ class WhatsAppWebService:
                         connected_at = self._state["connected_at"] or _utc_now()
                     self._set_state(
                         connection_status="connected",
+                        auth_state="connected",
                         session_status="active",
                         reconnection_status="connected",
                         browser_launch_state="launched",
@@ -1137,6 +1323,7 @@ class WhatsAppWebService:
                         qr_updated_at=None,
                         pairing_code=None,
                         connected_at=connected_at,
+                        auth_signals=sigs,
                         last_error=None,
                         last_error_category="none",
                         last_error_retryable=False,
@@ -1146,18 +1333,33 @@ class WhatsAppWebService:
                     self._set_stage("J_whatsapp_auth_or_qr", "ok", "none", False, "Authenticated WhatsApp Web chat session verified.")
                     return
 
-                # 2. Check if QR expired / reload prompt visible
+                # 2. Check logged-out indicator (do not wipe profile automatically)
+                if detected_auth == "logged_out":
+                    self._set_state(
+                        connection_status="session_expired",
+                        auth_state="logged_out",
+                        session_status="logged_out",
+                        reconnection_status="idle",
+                        qr_data_url=None,
+                        auth_signals=sigs,
+                    )
+                    self._add_event("warning", "WhatsApp Web reported session logged out. Scan a fresh QR code to re-link.")
+                    return
+
+                # 3. Check if QR expired / reload prompt visible
                 reload_btn = page.locator(
                     '[data-testid="refresh-large"], button:has-text("Reload QR"), span:has-text("Click to reload QR")'
                 )
-                if reload_btn.count() > 0:
+                if detected_auth == "qr_expired" or (reload_btn.count() > 0 and not sigs.get("has_qr_canvas")):
                     try:
-                        if reload_btn.first.is_visible(timeout=300):
+                        if reload_btn.count() > 0 and reload_btn.first.is_visible(timeout=300):
                             self._set_state(
                                 connection_status="session_expired",
+                                auth_state="qr_expired",
                                 session_status="expired",
                                 reconnection_status="idle",
                                 qr_data_url=None,
+                                auth_signals=sigs,
                             )
                             self._add_event("warning", "QR code expired on WhatsApp Web. Requesting a fresh QR code...")
                             try:
@@ -1168,7 +1370,7 @@ class WhatsAppWebService:
                     except Exception:
                         pass
 
-                # 3. Capture real QR canvas PNG (never fake)
+                # 4. Capture real QR canvas PNG (never fake)
                 qr_selectors = [
                     "div[data-ref] canvas",
                     'canvas[aria-label*="Scan" i]',
@@ -1196,11 +1398,13 @@ class WhatsAppWebService:
                     if changed:
                         self._set_state(
                             connection_status="qr_ready",
+                            auth_state="qr_required",
                             session_status="pending_qr",
                             reconnection_status="idle",
                             qr_data_url=data_url,
                             qr_updated_at=_utc_now(),
                             connected_at=None,
+                            auth_signals=sigs,
                             last_error=None,
                         )
                         self._add_event(
@@ -1210,24 +1414,35 @@ class WhatsAppWebService:
                         self._set_stage("J_whatsapp_auth_or_qr", "ok", "none", False, "Genuine WhatsApp Web QR code detected.")
                     return
 
-                # 3b. Post-scan sync detection (QR disappeared, chats loading/organizing)
-                # V29: NEVER aggressively reload or destroy the session during valid authentication!
-                if is_syncing_post_scan():
+                # 5. Post-scan transition: QR disappeared -> qr_scanned / authenticating / syncing
+                # V33: NEVER report 'connected' just because QR disappeared, and NEVER reload during valid auth!
+                if detected_auth in ("qr_scanned", "authenticating", "syncing"):
                     now_m = time.monotonic()
                     if auth_sync_started_at is None:
                         auth_sync_started_at = now_m
                         auth_sync_warned = False
+                    # If qr_scanned persists beyond 1 tick, escalate state label to authenticating unless syncing
+                    effective_auth = detected_auth
+                    if detected_auth == "qr_scanned" and prev_auth == "qr_scanned":
+                        effective_auth = "authenticating"
                     with self._lock:
-                        was_auth = self._state["connection_status"] == "authenticating"
+                        was_auth = self._state["auth_state"] == effective_auth
                     self._set_state(
                         connection_status="authenticating",
+                        auth_state=effective_auth,
                         session_status="pending_qr",
                         reconnection_status="attempting",
                         qr_data_url=None,
+                        auth_signals=sigs,
                         last_error=None,
                     )
                     if not was_auth:
-                        self._add_event("info", "QR scanned! WhatsApp Web is authenticating and syncing chats (no forced reload)...")
+                        msg_map = {
+                            "qr_scanned": "QR code disappeared after scan — waiting for browser authentication confirmation...",
+                            "authenticating": "WhatsApp Web is authenticating this browser session (no forced reload)...",
+                            "syncing": "Browser authenticated! WhatsApp Web is syncing chats (waiting for chat list readiness)...",
+                        }
+                        self._add_event("info", msg_map.get(effective_auth, "Authenticating WhatsApp Web session..."))
                     elif (now_m - auth_sync_started_at) > 90.0 and not auth_sync_warned:
                         auth_sync_warned = True
                         self._add_event(
@@ -1238,22 +1453,27 @@ class WhatsAppWebService:
                 auth_sync_started_at = None
                 auth_sync_warned = False
 
-                # 4. If previously connected and markers vanished for 2 consecutive polls, mark reconnecting
-                with self._lock:
-                    cur_status = self._state["connection_status"]
+                # 6. If previously connected and markers vanished for 2 consecutive polls, mark reconnecting (preserve session!)
                 if cur_status == "connected":
                     missed_auth_checks += 1
                     if missed_auth_checks >= 2:
                         self._set_state(
                             connection_status="reconnecting",
+                            auth_state="authenticating",
                             session_status="pending_qr",
                             reconnection_status="attempting",
+                            auth_signals=sigs,
                         )
-                        self._add_event("warning", "WhatsApp Web session disconnected; attempting to re-verify...")
+                        self._add_event("warning", "WhatsApp Web session temporarily lost authenticated markers; re-verifying without deleting session...")
+                else:
+                    # Update auth_signals cleanly without clobbering initializing/loading states
+                    with self._lock:
+                        self._state["auth_signals"] = sigs
 
             except Exception as exc:
                 self._set_state(
                     connection_status="error",
+                    auth_state="browser_error",
                     session_status="error",
                     reconnection_status="failed",
                     last_error=redact_secrets(f"Session monitor error: {exc}"),

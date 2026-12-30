@@ -1,10 +1,11 @@
-# ND WhatsApp Gateway — Naidu Digital (V32 / v3.2.0 Source-Only)
+# ND WhatsApp Gateway — Naidu Digital (V33 / v3.3.0 Source-Only)
 
-Independent local & cloud-ready WhatsApp integration gateway featuring **immediately durable encrypted cloud sessions (crash-safe)**, **aligned Playwright `1.66.1` + Docker image (`v1.66.1-noble`)**, **10-stage non-secret browser diagnostics (A–J)**, **safe Auto-Solver (never reloads healthy sessions)**, **every-launch private-phrase unlock (local)**, **AES-256-GCM + scrypt encrypted vault storage**, **zero GitHub login requirements**, API key management, **multipart/form-data** attachment uploads, real **Inbox & Conversations**, **HMAC-SHA256 signed Webhooks & Events**, bulk Excel sending, PDF invoice generation, and OTP send/verify.
+Independent local & cloud-ready WhatsApp integration gateway featuring **fail-fast atomic cloud session persistence**, **multi-signal language-independent WhatsApp auth detection (13 states + monotonic `state_seq`)**, **stale-proof QR-to-dashboard polling**, **aligned Playwright `1.66.1` + Docker image (`v1.66.1-noble`)**, **enriched non-secret diagnostics (A–J + persistence + Render flags)**, **every-launch private-phrase unlock (local)**, **AES-256-GCM + scrypt encrypted vault storage**, **zero GitHub login requirements**, API key management, **multipart/form-data** attachment uploads, real **Inbox & Conversations**, **HMAC-SHA256 signed Webhooks & Events**, bulk Excel sending, PDF invoice generation, and OTP send/verify.
 
 > **Important Scope & Security Notices:**
-> - **V28 Windows EXE is untouched:** V32 is strictly a **source-code update**. The working `exe/NDWhatsAppGateway_v28.exe` remains completely separate and unmodified.
-> - **Hosted Mode (`cloud` / Render):** Unlocks `/data/ND WhatsApp Gateway` using `ND_DATA_DIR=/data` and `ND_VAULT_PASSPHRASE` env vars. Critical auth mutations (sign-in, logout, API key creation/regeneration/revocation) call `save_encrypted_db()` **immediately** (atomic SQLite backup → AES-256-GCM encrypt → verify → `os.replace`) so sessions survive crashes/restarts even between periodic snapshots.
+> - **V28 Windows EXE is untouched:** V33 is strictly a **source-code update**. The working `exe/NDWhatsAppGateway_v28.exe` remains completely separate and unmodified.
+> - **Hosted Mode (`cloud` / Render):** Unlocks `/data/ND WhatsApp Gateway` using `ND_DATA_DIR=/data` and `ND_VAULT_PASSPHRASE` env vars. Critical auth mutations (sign-in, logout, API key changes) call `save_encrypted_db()` **immediately** and propagate failures (`503`) with rollback instead of silently issuing unsaved tokens.
+> - **`ND_NO_BROWSER=1` Clarification:** Only suppresses `webbrowser.open()` on headless Linux servers (`app.py`). It does **not** disable Playwright or Chromium.
 > - **Local Desktop Mode (`local`):** Every launch prompts for the private phrase in a native masked dialog and opens the native folder picker (`ND WhatsApp Gateway`). Sessions stay strictly ephemeral in memory and lock on exit.
 > - **Phrase Never Stored:** Never written to source, SQLite, `.env`, JSON, browser storage, logs, or Git.
 > - **No Meta Cloud API required.** Uses genuine Playwright + Chromium (no hardcoded fake user-agent or stealth evasion).
@@ -12,7 +13,7 @@ Independent local & cloud-ready WhatsApp integration gateway featuring **immedia
 ## Diagnostics & Health Endpoints
 
 - `GET /api/health` — Lightweight Render health check (does not require WhatsApp to be connected).
-- `GET /api/diagnostics` (alias `/api/health/diagnostics`) — Strictly non-secret 10-stage diagnostics (A–J: Playwright package, browser executable, browser dependencies, launch, context, profile writable, external network, WhatsApp navigation, app loaded, auth/QR) plus `available_ram_mb`, `free_disk_mb`, and `resource_warnings`. Pass `?probe=1` to run a live DNS/TCP:443 check to `web.whatsapp.com` (zero secrets/cookies sent).
+- `GET /api/diagnostics` (alias `/api/health/diagnostics`) — Strictly non-secret 10-stage diagnostics (A–J), `playwright_version`, `chromium_launch_result`, `context_health`, `whatsapp_navigation_status`, `auth_state`, `state_seq`, `auth_signals` (counts/booleans only), `session_persistence` (`last_persist_at`, `last_persist_ok`, `last_persist_error`), `render_config` (non-secret booleans), `available_ram_mb`, `free_disk_mb`, and `resource_warnings`. Pass `?probe=1` to run a live DNS/TCP:443 check to `web.whatsapp.com` (zero secrets/cookies sent).
 
 ## V30 Startup Flow (Local Windows Source Mode)
 

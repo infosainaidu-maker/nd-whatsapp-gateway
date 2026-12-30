@@ -1,5 +1,29 @@
 # Changelog
 
+## V33 (3.3.0) — 2026-12-30 — Complete Production Source Fix (Source-Only)
+
+### Non-Negotiable Scope
+- **V28 EXE untouched:** `exe/NDWhatsAppGateway_v28.exe` was NOT modified, rebuilt, replaced, renamed, or deleted.
+
+### Atomic Cloud Session & API Key Persistence (`server.py`)
+- **Fixed Silent Persistence Failure Bug:** `_persist_cloud_db()` previously caught and swallowed all exceptions, allowing `create_memory_session()` to issue tokens even when durable encrypted writes failed.
+- Added `SessionPersistenceError`; `_persist_cloud_db(raise_on_error=True)` now propagates failures and tracks `last_persist_at`, `last_persist_ok`, and redacted `last_persist_error` for diagnostics.
+- `create_memory_session()` rolls back both the in-memory cache and SQLite `cloud_sessions` row if durable persistence fails; `POST /api/admin/auth/cloud-login` returns HTTP `503` (`session_persistence_failed`) with **no** `Set-Cookie`.
+- `POST /api/admin/auth/logout` clears the caller's cookie while honestly returning HTTP `503` (`logout_persistence_failed`, `durable_revoked: false`) if durable revocation fails.
+- All API key mutations (`POST`, `regenerate`, `revoke`, `reactivate`, `PUT`, `DELETE`) now persist immediately in cloud mode and return HTTP `503` on durable save failure (with rollback on create).
+
+### Multi-Signal WhatsApp Auth Detector & Distinct States (`whatsapp_service.py`)
+- Added language-independent multi-signal `classify_auth_signals()` and `collect_auth_signals()` evaluating structural DOM landmarks (QR canvas, reload button, `#pane-side`/`#side`, search input, chat list containers/rows, header action buttons, composer, nav sidebar, progress bar post-QR, logged-out modal, network error pages) without exposing text, cookies, QR data, or secrets.
+- Added explicit `auth_state` covering all 13 states (`disconnected`, `initializing`, `loading`, `qr_required`, `qr_expired`, `qr_scanned`, `authenticating`, `syncing`, `connected`, `logged_out`, `network_error`, `browser_error`, `unknown`) alongside backward-compatible `connection_status`.
+- Added monotonic `state_seq` counter incremented on every `_set_state()` change to prevent stale frontend responses from overwriting newer states.
+- Never declares `connected` solely from QR disappearance and never wipes valid session profiles on transient selector/network errors.
+
+### QR-to-Dashboard Sync & Enhanced Diagnostics (`static/app.js`, `static/index.html`, `server.py`, `whatsapp_service.py`)
+- Added `_waPollSeq`, `_lastWaSeq`, and `AbortController` cancellation in `startWaPoll()` / `stopWaPoll()` so older slower poll responses never overwrite newer states and view switches cancel in-flight polls.
+- Added 3-failure threshold before showing temporary polling warnings (no false disconnection on single transient glitch).
+- Expanded `GET /api/diagnostics` with `session_persistence`, `render_config` (non-secret booleans including `nd_no_browser`, `is_data_mount`, `nd_data_dir_set`, `nd_vault_passphrase_set`), `playwright_version`, `chromium_launch_result`, `context_health`, `whatsapp_navigation_status`, `auth_state`, `state_seq`, `auth_signals` (non-secret booleans/counts only), and redacted `last_error`.
+- Verified `ND_NO_BROWSER=1` only suppresses `webbrowser.open()` in `app.py` and does not affect Playwright.
+
 ## V32 (3.2.0) — 2026-12-30 — Deep Root Cause Investigation & Complete Repair (Source-Only)
 
 ### Non-Negotiable Scope

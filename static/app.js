@@ -18,7 +18,7 @@
   };
 
   const VIEW_META = {
-    dashboard: { title: "Dashboard", subtitle: "Live status, API metrics, and gateway health (V32)" },
+    dashboard: { title: "Dashboard", subtitle: "Live status, API metrics, and gateway health (V33)" },
     connection: { title: "WhatsApp Connection", subtitle: "Authorized QR-based WhatsApp Web session manager" },
     keys: { title: "API Key Management", subtitle: "Generate, regenerate, test, close, and revoke independent API keys" },
     applications: { title: "Applications", subtitle: "Create, edit, disable, or delete external projects like Naidu Nexus" },
@@ -238,7 +238,7 @@
     if (errEl) errEl.classList.add("hidden");
 
     if (opts.requiresCloudSignin && isCloud) {
-      document.title = "ND WhatsApp Gateway V32 | Hosted Sign In";
+      document.title = "ND WhatsApp Gateway V33 | Hosted Sign In";
       if (cForm) cForm.classList.remove("hidden");
       if (rBtn) rBtn.classList.add("hidden");
       $("#auth-subtitle").textContent = message || "Sign in with the hosted vault passphrase configured for this Render deployment.";
@@ -247,7 +247,7 @@
 
     if (cForm) cForm.classList.add("hidden");
     if (rBtn) rBtn.classList.remove("hidden");
-    document.title = isCloud ? "ND WhatsApp Gateway V32 | Hosted Status" : "ND WhatsApp Gateway V32 | Locked";
+    document.title = isCloud ? "ND WhatsApp Gateway V33 | Hosted Status" : "ND WhatsApp Gateway V33 | Locked";
     const sub = $("#auth-subtitle");
     if (sub) {
       if (message) {
@@ -330,7 +330,7 @@
 
   function showApp() {
     const isCloud = state.mode === "cloud";
-    document.title = isCloud ? "ND WhatsApp Gateway V32 (Cloud) | Naidu Digital" : "ND WhatsApp Gateway V32 | Naidu Digital";
+    document.title = isCloud ? "ND WhatsApp Gateway V33 (Cloud) | Naidu Digital" : "ND WhatsApp Gateway V33 | Naidu Digital";
     $("#auth-screen").classList.add("hidden");
     $("#app-shell").classList.remove("hidden");
     const name = state.admin?.full_name || "Vault Owner";
@@ -395,31 +395,71 @@
 
   $("#topbar-refresh").addEventListener("click", () => navigate(state.view));
 
+  let _waPollSeq = 0;
+  let _lastWaSeq = 0;
+  let _waPollFailCount = 0;
+  let _waPollController = null;
+
   function startWaPoll() {
     stopWaPoll();
     let busy = false;
+    const pollToken = ++_waPollSeq;
     const tick = async () => {
-      if (busy || !state.admin || state.view !== "connection") return;
+      if (pollToken !== _waPollSeq || busy || !state.admin || state.view !== "connection") return;
       busy = true;
+      const reqSeq = ++_waPollSeq;
+      const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+      _waPollController = ctrl;
       try {
-        const r = await api("/api/admin/whatsapp/status", { timeoutMs: 10000 });
-        if (r.ok && r.data.whatsapp) {
-          updateWaIndicators(r.data.whatsapp);
-          renderConnectionPanels(r.data.whatsapp);
-          const st = r.data.whatsapp.connection_status;
-          const active = ["starting", "launching", "browser_ready", "loading_whatsapp", "qr_ready", "authenticating", "pairing_ready", "reconnecting"].includes(st);
-          state.waTimer = setTimeout(tick, active ? 1200 : 3000);
+        const r = await api("/api/admin/whatsapp/status", { timeoutMs: 10000, signal: ctrl ? ctrl.signal : undefined });
+        if (pollToken !== _waPollSeq) return;
+        if (r.ok && r.data && r.data.whatsapp) {
+          _waPollFailCount = 0;
+          const wa = r.data.whatsapp;
+          const serverSeq = Number(wa.state_seq || 0);
+          // Prevent older/stale responses from overwriting newer state
+          if (serverSeq > 0 && serverSeq < _lastWaSeq) {
+            state.waTimer = setTimeout(tick, 1200);
+            return;
+          }
+          if (serverSeq >= _lastWaSeq) _lastWaSeq = serverSeq;
+          if (reqSeq >= pollToken) {
+            updateWaIndicators(wa);
+            renderConnectionPanels(wa);
+          }
+          const st = wa.auth_state || wa.connection_status;
+          const active = ["starting", "launching", "initializing", "loading", "browser_ready", "loading_whatsapp", "qr_ready", "qr_required", "qr_scanned", "authenticating", "syncing", "pairing_ready", "reconnecting"].includes(st);
+          state.waTimer = setTimeout(tick, active ? 1500 : 3500);
           return;
         }
+        _waPollFailCount += 1;
+        if (_waPollFailCount >= 3) {
+          const errEl = $("#conn-error");
+          if (errEl && errEl.classList.contains("hidden")) {
+            errEl.innerHTML = `<div><strong>Temporary Polling Issue:</strong> Could not refresh WhatsApp status (${_waPollFailCount} failed attempts). Keeping last known state.</div>`;
+            errEl.classList.remove("hidden");
+          }
+        }
+      } catch (e) {
+        if (e && e.name === "AbortError") return;
+        _waPollFailCount += 1;
       } finally {
+        if (_waPollController === ctrl) _waPollController = null;
         busy = false;
       }
-      state.waTimer = setTimeout(tick, 3000);
+      if (pollToken === _waPollSeq) {
+        state.waTimer = setTimeout(tick, Math.min(8000, 2500 + _waPollFailCount * 1000));
+      }
     };
-    state.waTimer = setTimeout(tick, 800);
+    state.waTimer = setTimeout(tick, 600);
   }
 
   function stopWaPoll() {
+    _waPollSeq += 1;
+    if (_waPollController) {
+      try { _waPollController.abort(); } catch {}
+      _waPollController = null;
+    }
     if (state.waTimer) {
       clearTimeout(state.waTimer);
       clearInterval(state.waTimer);
@@ -813,9 +853,10 @@
   function renderConnectionPanels(wa) {
     if (!$("#conn-qr-stage")) return;
     const st = wa.connection_status || "disconnected";
+    const authSt = wa.auth_state || st;
     $("#conn-pill").className = "pill " + waPillClass(st);
-    $("#conn-pill").textContent = st;
-    $("#conn-stat-connection").textContent = st;
+    $("#conn-pill").textContent = authSt !== st ? `${authSt} (${st})` : st;
+    $("#conn-stat-connection").textContent = authSt !== st ? `${authSt} (${st})` : st;
     $("#conn-stat-session").textContent = wa.session_status || "inactive";
     $("#conn-stat-reconnect").textContent = wa.reconnection_status || "idle";
     $("#conn-stat-browser").textContent = wa.browser_channel || (wa.browser_engine_ready ? "Detected (Idle)" : "Not Found");
@@ -886,19 +927,36 @@
         <div style="font-weight:600; color:var(--navy-900);">Could not connect WhatsApp Web</div>
         <div class="muted small">${esc(wa.last_error || "Check browser installation and click Connect WhatsApp to retry.")}</div>
       `;
-    } else if (["starting", "launching", "browser_ready", "loading_whatsapp", "reconnecting", "authenticating"].includes(st)) {
+    } else if (["starting", "launching", "initializing", "loading", "browser_ready", "loading_whatsapp", "reconnecting", "qr_scanned", "authenticating", "syncing"].includes(authSt) || ["starting", "launching", "browser_ready", "loading_whatsapp", "reconnecting", "authenticating"].includes(st)) {
       const msgMap = {
         starting: "Starting browser worker in background...",
+        initializing: "Initializing WhatsApp Web browser worker...",
         launching: "Launching browser engine...",
         browser_ready: "Browser ready. Navigating to web.whatsapp.com...",
+        loading: "Loading WhatsApp Web login screen...",
         loading_whatsapp: "Loading WhatsApp Web login screen...",
-        authenticating: "QR scanned! Authenticating & syncing chats (no aggressive auto-reload)...",
-        reconnecting: "Re-verifying WhatsApp Web session...",
+        qr_scanned: "QR code scanned! Waiting for browser authentication confirmation...",
+        authenticating: "Authenticating browser session (no aggressive auto-reload)...",
+        syncing: "Browser authenticated! Syncing chats — waiting for chat list readiness...",
+        reconnecting: "Re-verifying WhatsApp Web session without deleting profile...",
       };
+      const label = msgMap[authSt] || msgMap[st] || "Waiting for live WhatsApp Web browser state...";
       stage.innerHTML = `
-        <div class="pill pill-warn">${esc(st.replace(/_/g, " ").toUpperCase())}</div>
-        <div style="font-weight:600; color:var(--navy-900);">${esc(msgMap[st] || "Waiting for live WhatsApp Web browser state...")}</div>
-        <div class="muted small">Fetching authentic state directly from web.whatsapp.com. This page updates automatically every second.</div>
+        <div class="pill pill-warn">${esc(authSt.replace(/_/g, " ").toUpperCase())}</div>
+        <div style="font-weight:600; color:var(--navy-900);">${esc(label)}</div>
+        <div class="muted small">Fetching authentic state directly from web.whatsapp.com. State updates automatically without stale overwrites.</div>
+      `;
+    } else if (authSt === "logged_out") {
+      stage.innerHTML = `
+        <div class="pill pill-warn">LOGGED OUT</div>
+        <div style="font-weight:600; color:var(--navy-900);">WhatsApp Web session was logged out</div>
+        <div class="muted small">Click <strong>Connect WhatsApp</strong> to load a fresh QR code and re-link your phone.</div>
+      `;
+    } else if (authSt === "network_error") {
+      stage.innerHTML = `
+        <div class="pill pill-danger">NETWORK ERROR</div>
+        <div style="font-weight:600; color:var(--navy-900);">Network error reaching web.whatsapp.com</div>
+        <div class="muted small">Valid session data is preserved. Check outbound connectivity and retry.</div>
       `;
     } else {
       stage.innerHTML = `
@@ -2565,7 +2623,7 @@ Create a clean, reusable backend service module (sendMessage, sendPdf, sendInvoi
         <div class="card card-cream stack-sm">
           <div class="row-between">
             <div>
-              <div class="card-title">Encrypted Vault Status (V32)</div>
+              <div class="card-title">Encrypted Vault Status (V33)</div>
               <div class="small muted">All data lives inside your selected <strong>ND WhatsApp Gateway</strong> folder encrypted with <strong>AES-256-GCM + scrypt</strong>.</div>
             </div>
             <button type="button" id="vault-save-now-btn" class="btn btn-navy btn-sm">Save Encrypted Snapshot</button>

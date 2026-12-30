@@ -57,13 +57,17 @@ from security import (
 )
 from whatsapp_service import WhatsAppWebService
 
-# V32: Local desktop uses ephemeral in-memory session-only cookie;
+# V33: Local desktop uses ephemeral in-memory session-only cookie;
 # hosted cloud mode uses SHA-256 hashed, expiring, immediately-persisted revocable cookie.
 SESSION_COOKIE_NAME = "nd_wa_session"
 
 mimetypes.add_type("text/javascript", ".js")
 mimetypes.add_type("text/css", ".css")
 mimetypes.add_type("image/svg+xml", ".svg")
+
+
+class SessionPersistenceError(RuntimeError):
+    """Raised when durable encrypted cloud persistence fails."""
 
 
 class GatewayContext:
@@ -90,26 +94,72 @@ class GatewayContext:
         self.limiter = SlidingWindowRateLimiter()
         self.started_at = time.monotonic()
         self.started_at_iso = utc_now_iso()
+        self._persist_lock = threading.Lock()
+        self._last_persist_at: str | None = None
+        self._last_persist_ok: bool | None = None
+        self._last_persist_error: str | None = None
 
-    def _persist_cloud_db(self) -> None:
-        """Immediately flush encrypted SQLite DB on critical cloud auth/key mutations."""
+    def get_persistence_status(self) -> dict[str, Any]:
+        with self._persist_lock:
+            return {
+                "enabled": bool(self.operating_mode == "cloud" and self.vault is not None),
+                "last_persist_at": self._last_persist_at,
+                "last_persist_ok": self._last_persist_ok,
+                "last_persist_error": self._last_persist_error,
+            }
+
+    def _persist_cloud_db(self, *, raise_on_error: bool = True) -> bool:
+        """Immediately flush encrypted SQLite DB on critical cloud auth/key mutations.
+
+        V33: Propagates persistence failures by default so callers NEVER report a
+        session or security mutation as durably saved when encrypted write failed.
+        """
         if self.operating_mode != "cloud" or not self.vault_unlocked or self.vault is None:
-            return
+            return True
         fn = getattr(self.vault, "save_encrypted_db", None) or getattr(self.vault, "save_encrypted", None)
-        if callable(fn):
-            try:
-                fn()
-            except Exception as exc:
-                print(f"[WARNING] Immediate cloud DB vault persistence warning: {redact_secrets(str(exc))}")
+        if not callable(fn):
+            msg = "Vault persistence handler is unavailable in cloud mode."
+            with self._persist_lock:
+                self._last_persist_ok = False
+                self._last_persist_error = msg
+            if raise_on_error:
+                raise SessionPersistenceError(msg)
+            return False
+        try:
+            fn()
+            with self._persist_lock:
+                self._last_persist_at = utc_now_iso()
+                self._last_persist_ok = True
+                self._last_persist_error = None
+            return True
+        except Exception as exc:
+            safe_err = redact_secrets(str(exc))[:240]
+            with self._persist_lock:
+                self._last_persist_ok = False
+                self._last_persist_error = safe_err
+            print(f"[ERROR] Immediate cloud DB vault persistence failed: {safe_err}")
+            if raise_on_error:
+                raise SessionPersistenceError(f"Durable encrypted persistence failed: {safe_err}") from exc
+            return False
 
     def create_memory_session(self, user_agent: str = "", ip: str = "") -> str:
         raw_tok, tok_hash = generate_session_token()
         if self.operating_mode == "cloud":
-            # Persist SHA-256 hashed, expiring, revocable session inside encrypted vault DB immediately
+            # Persist SHA-256 hashed, expiring, revocable session inside encrypted vault DB immediately.
+            # V33: Roll back SQLite row and in-memory cache if durable encrypted write fails.
             rec = self.db.create_cloud_session(tok_hash, ttl_hours=CLOUD_SESSION_TTL_HOURS, ip_address=ip, user_agent=user_agent)
             with self._sess_lock:
                 self._sessions[tok_hash] = rec
-            self._persist_cloud_db()
+            try:
+                self._persist_cloud_db(raise_on_error=True)
+            except Exception:
+                with self._sess_lock:
+                    self._sessions.pop(tok_hash, None)
+                try:
+                    self.db.delete_cloud_session(tok_hash)
+                except Exception:
+                    pass
+                raise
             return raw_tok
         with self._sess_lock:
             self._sessions[tok_hash] = {
@@ -129,7 +179,10 @@ class GatewayContext:
             cached = self._sessions.get(tok_hash)
         if cached:
             if self.operating_mode == "cloud" and cached.get("expires_at") and cached["expires_at"] <= utc_now_iso():
-                self.delete_memory_session(raw_token)
+                try:
+                    self.delete_memory_session(raw_token, raise_on_error=False)
+                except Exception:
+                    pass
                 return None
             return cached
         if self.operating_mode == "cloud":
@@ -140,7 +193,7 @@ class GatewayContext:
                 return rec
         return None
 
-    def delete_memory_session(self, raw_token: str | None) -> bool:
+    def delete_memory_session(self, raw_token: str | None, *, raise_on_error: bool = True) -> bool:
         if not raw_token:
             return False
         tok_hash = hash_token(raw_token)
@@ -150,18 +203,15 @@ class GatewayContext:
             db_removed = self.db.delete_cloud_session(tok_hash)
             removed = db_removed or removed
             if db_removed:
-                self._persist_cloud_db()
+                self._persist_cloud_db(raise_on_error=raise_on_error)
         return removed
 
-    def clear_all_memory_sessions(self) -> None:
+    def clear_all_memory_sessions(self, *, raise_on_error: bool = True) -> None:
         with self._sess_lock:
             self._sessions.clear()
         if self.operating_mode == "cloud":
-            try:
-                self.db.delete_all_cloud_sessions()
-                self._persist_cloud_db()
-            except Exception:
-                pass
+            self.db.delete_all_cloud_sessions()
+            self._persist_cloud_db(raise_on_error=raise_on_error)
 
     def get_vault_public_status(self) -> dict[str, Any]:
         if self.vault is not None and hasattr(self.vault, "get_public_status"):
@@ -807,6 +857,7 @@ def make_handler(ctx: GatewayContext):
                 do_probe = (query.get("probe") or ["0"])[0] in ("1", "true", "yes")
                 wa_diag = ctx.wa.get_diagnostics(probe_network=do_probe) if hasattr(ctx.wa, "get_diagnostics") else {}
                 v_stat = ctx.get_vault_public_status()
+                data_dir_env = os.environ.get("ND_DATA_DIR", "").strip()
                 self._send_json(
                     200,
                     {
@@ -820,6 +871,16 @@ def make_handler(ctx: GatewayContext):
                             "cipher": v_stat.get("cipher", "AES-256-GCM"),
                             "kdf": v_stat.get("kdf", "scrypt"),
                             "last_saved_at": v_stat.get("last_saved_at"),
+                        },
+                        "session_persistence": ctx.get_persistence_status(),
+                        "render_config": {
+                            "is_render_env": bool(os.environ.get("RENDER") or os.environ.get("RENDER_SERVICE_ID")),
+                            "nd_data_dir_set": bool(data_dir_env),
+                            "nd_vault_passphrase_set": bool(os.environ.get("ND_VAULT_PASSPHRASE")),
+                            "nd_no_browser": os.environ.get("ND_NO_BROWSER", "").lower() in ("1", "true"),
+                            "is_data_mount": os.path.isdir("/data") and os.path.ismount("/data") if hasattr(os.path, "ismount") else False,
+                            "playwright_browsers_path_set": bool(os.environ.get("PLAYWRIGHT_BROWSERS_PATH")),
+                            "cloud_session_ttl_hours": CLOUD_SESSION_TTL_HOURS,
                         },
                         "whatsapp": wa_diag,
                     },
@@ -1616,7 +1677,18 @@ def make_handler(ctx: GatewayContext):
                 if not candidate or not ctx.vault.verify_phrase(candidate):
                     self._send_json(403, {"ok": False, "error": "invalid_passphrase", "message": "Invalid hosted vault passphrase."})
                     return
-                new_tok = ctx.create_memory_session(self.headers.get("User-Agent", ""), ip)
+                try:
+                    new_tok = ctx.create_memory_session(self.headers.get("User-Agent", ""), ip)
+                except SessionPersistenceError as exc:
+                    self._send_json(
+                        503,
+                        {
+                            "ok": False,
+                            "error": "session_persistence_failed",
+                            "message": f"Sign-in could not be saved durably; session was NOT created. {redact_secrets(str(exc))[:180]}",
+                        },
+                    )
+                    return
                 session = ctx.get_memory_session(new_tok)
                 secure_flag = "; Secure" if self._is_https() else ""
                 max_age = CLOUD_SESSION_TTL_HOURS * 3600
@@ -1641,11 +1713,29 @@ def make_handler(ctx: GatewayContext):
                 if ctx.operating_mode == "cloud":
                     # Cloud browser logout ends ONLY this browser's session — NEVER locks or shuts down the shared Render service!
                     tok = self._extract_session_token()
-                    ctx.delete_memory_session(tok)
+                    try:
+                        ctx.delete_memory_session(tok, raise_on_error=True)
+                    except SessionPersistenceError as exc:
+                        self._send_json(
+                            503,
+                            {
+                                "ok": False,
+                                "error": "logout_persistence_failed",
+                                "durable_revoked": False,
+                                "vault_locked": False,
+                                "authenticated": False,
+                                "requires_cloud_signin": True,
+                                "mode": ctx.operating_mode,
+                                "message": f"Browser cookie cleared, but durable session revocation failed: {redact_secrets(str(exc))[:180]}",
+                            },
+                            extra_headers={"Set-Cookie": cookie},
+                        )
+                        return
                     self._send_json(
                         200,
                         {
                             "ok": True,
+                            "durable_revoked": True,
                             "vault_locked": False,
                             "authenticated": False,
                             "requires_cloud_signin": True,
@@ -1879,7 +1969,12 @@ def make_handler(ctx: GatewayContext):
                     return
                 full_key, key_hash, key_prefix, last4 = generate_api_key()
                 rec = ctx.db.create_api_key(app_id=app_id, name=name, key_prefix=key_prefix, key_last4=last4, key_hash=key_hash)
-                ctx._persist_cloud_db()
+                try:
+                    ctx._persist_cloud_db(raise_on_error=True)
+                except SessionPersistenceError as exc:
+                    ctx.db.delete_api_key(rec["id"])
+                    self._send_json(503, {"ok": False, "error": "persistence_failed", "message": redact_secrets(str(exc))[:180]})
+                    return
                 self._send_json(
                     201,
                     {
@@ -1899,7 +1994,11 @@ def make_handler(ctx: GatewayContext):
                 if not rec:
                     self._send_json(404, {"ok": False, "error": "not_found", "message": "API key not found."})
                     return
-                ctx._persist_cloud_db()
+                try:
+                    ctx._persist_cloud_db(raise_on_error=True)
+                except SessionPersistenceError as exc:
+                    self._send_json(503, {"ok": False, "error": "persistence_failed", "message": f"Key rotated in memory but durable save failed: {redact_secrets(str(exc))[:180]}"})
+                    return
                 self._send_json(
                     200,
                     {
@@ -1916,13 +2015,23 @@ def make_handler(ctx: GatewayContext):
             if m_revoke and method == "POST":
                 ok = ctx.db.revoke_api_key(m_revoke.group(1))
                 if ok:
-                    ctx._persist_cloud_db()
+                    try:
+                        ctx._persist_cloud_db(raise_on_error=True)
+                    except SessionPersistenceError as exc:
+                        self._send_json(503, {"ok": False, "error": "persistence_failed", "message": redact_secrets(str(exc))[:180]})
+                        return
                 self._send_json(200 if ok else 404, {"ok": ok, "message": "API key closed/revoked." if ok else "Key not found or already closed."})
                 return
 
             m_reactivate = re.match(r"^/api/admin/keys/([^/]+)/reactivate$", path)
             if m_reactivate and method == "POST":
                 ok = ctx.db.reactivate_api_key(m_reactivate.group(1))
+                if ok:
+                    try:
+                        ctx._persist_cloud_db(raise_on_error=True)
+                    except SessionPersistenceError as exc:
+                        self._send_json(503, {"ok": False, "error": "persistence_failed", "message": redact_secrets(str(exc))[:180]})
+                        return
                 self._send_json(200 if ok else 404, {"ok": ok, "message": "API key re-opened and active." if ok else "Key not found."})
                 return
 
@@ -1942,10 +2051,21 @@ def make_handler(ctx: GatewayContext):
                     if not updated:
                         self._send_json(404, {"ok": False, "error": "not_found", "message": "API key not found."})
                         return
+                    try:
+                        ctx._persist_cloud_db(raise_on_error=True)
+                    except SessionPersistenceError as exc:
+                        self._send_json(503, {"ok": False, "error": "persistence_failed", "message": redact_secrets(str(exc))[:180]})
+                        return
                     self._send_json(200, {"ok": True, "key": updated})
                     return
                 if method == "DELETE":
                     ok = ctx.db.delete_api_key(key_id)
+                    if ok:
+                        try:
+                            ctx._persist_cloud_db(raise_on_error=True)
+                        except SessionPersistenceError as exc:
+                            self._send_json(503, {"ok": False, "error": "persistence_failed", "message": redact_secrets(str(exc))[:180]})
+                            return
                     self._send_json(200 if ok else 404, {"ok": ok})
                     return
 
@@ -2571,7 +2691,7 @@ def make_handler(ctx: GatewayContext):
                     return
                 eid = ctx.dispatch_webhook_event(
                     "automation.event",
-                    {"type": "webhook_test", "webhook_id": wh["id"], "message": "Test event from ND WhatsApp Gateway V32"},
+                    {"type": "webhook_test", "webhook_id": wh["id"], "message": "Test event from ND WhatsApp Gateway V33"},
                 )
                 self._send_json(200, {"ok": True, "event_id": eid, "message": "Test webhook event dispatched asynchronously."})
                 return
