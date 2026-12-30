@@ -27,18 +27,18 @@ jobs:
         run: |
           python -m py_compile app.py config.py database.py device_auth.py doc_utils.py file_validation.py security.py server.py vault_manager.py whatsapp_service.py
 
-      - name: Check required files, V30 version consistency, and removed legacy auth UI
+      - name: Check required files, V31 version consistency, and removed legacy auth UI
         run: |
           python -c "
           import pathlib, config
           ver = pathlib.Path('VERSION').read_text().strip()
-          assert ver == config.APP_VERSION == '3.0.0', f'Mismatch: VERSION={ver} vs config.APP_VERSION={config.APP_VERSION}'
-          for p in ['vault_manager.py', 'static/index.html', 'static/styles.css', 'static/app.js', 'requirements.txt', '.gitignore', '.env.example']:
+          assert ver == config.APP_VERSION == '3.1.0', f'Mismatch: VERSION={ver} vs config.APP_VERSION={config.APP_VERSION}'
+          for p in ['vault_manager.py', 'static/index.html', 'static/styles.css', 'static/app.js', 'requirements.txt', '.gitignore', '.env.example', 'Dockerfile', 'render.yaml']:
               assert pathlib.Path(p).is_file(), f'Missing {p}'
           html = pathlib.Path('static/index.html').read_text(encoding='utf-8')
           for banned in ['github-login-btn', 'access-setup-form', 'unlock-form', 'lock-device-btn']:
-              assert banned not in html, f'Legacy auth UI element must stay removed in V30: {banned}'
-          print(f'OK: V30 ({ver}) and all required security checks passed.')
+              assert banned not in html, f'Legacy auth UI element must stay removed in V31: {banned}'
+          print(f'OK: V31 ({ver}) and all required security checks passed.')
           "
 
       - name: Run automated test suite

@@ -32,7 +32,7 @@ def _read_version() -> str:
             text = (base / "VERSION").read_text(encoding="utf-8", errors="ignore").strip()
             if text:
                 return text.split()[0]
-    return "3.0.0"
+    return "3.1.0"
 
 
 APP_VERSION = _read_version()
@@ -117,6 +117,8 @@ WEBHOOK_TIMEOUT_SECONDS = int(os.environ.get("ND_WEBHOOK_TIMEOUT_SECONDS", "8"))
 
 # Hosted/cloud mode only (never used to send local phrase to any external server).
 HOSTED_VAULT_PASSPHRASE = os.environ.get("ND_VAULT_PASSPHRASE", "")
+CLOUD_SESSION_TTL_HOURS = max(1, min(168, int(os.environ.get("ND_CLOUD_SESSION_TTL_HOURS", "24"))))
+CLOUD_SNAPSHOT_INTERVAL_SECONDS = max(60, int(os.environ.get("ND_SNAPSHOT_INTERVAL_SECONDS", "600")))
 
 IS_FROZEN_EXE = bool(getattr(sys, "frozen", False))
 

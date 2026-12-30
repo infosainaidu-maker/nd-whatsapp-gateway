@@ -1,54 +1,43 @@
-# ND WhatsApp Gateway CRM — V30 Test Report (Source-Only)
+# ND WhatsApp Gateway CRM — V31 Test Report (Source-Only)
 
-**Version:** `3.0.0` (V30)  
-**Date:** 2026-12-29  
-**Environment:** Windows 10, Python 3.12, `cryptography 51.0.1`, `hashlib.scrypt`, `tkinter`, Node.js (`node --check`), Git  
+**Version:** `3.1.0` (V31)  
+**Date:** 2026-12-30  
+**Environment:** Windows 10, Python 3.12.5, Playwright 1.66.1, `cryptography 51.0.1`, Node.js (`node --check`), Git  
 **Scope:** Source-only update — `exe/NDWhatsAppGateway_v28.exe` was **NOT touched**.
 
-## 1. V28 EXE Untouched Verification
-
-| Check | Baseline (Before V30) | After V30 | Status |
-|---|---|---|---|
-| Path | `exe/NDWhatsAppGateway_v28.exe` | `exe/NDWhatsAppGateway_v28.exe` | UNTOUCHED |
-| Size | `76265790` bytes | `76265790` bytes | MATCH |
-| SHA-256 | `18A84693CF9BD3BFAC3DCBE06D6E4D59645BFF29C285068C37124BAA4D9183C7` | `18A84693CF9BD3BFAC3DCBE06D6E4D59645BFF29C285068C37124BAA4D9183C7` | MATCH |
-
-## 2. Automated Verification Commands
+## 1. Automated Verification Summary
 
 | Check | Command | Result |
 |---|---|---|
-| Python Syntax | `python -m py_compile app.py config.py database.py device_auth.py doc_utils.py file_validation.py security.py server.py vault_manager.py whatsapp_service.py tests\test_v30.py` | **PASS** (`PY_COMPILE_OK`) |
-| JavaScript Syntax | `node --check static\app.js` | **PASS** (`EXIT=0`) |
-| CI Static Security Check | `VERSION == config.APP_VERSION == '3.0.0'` & legacy HTML elements removed | **PASS** (`CI_STATIC_CHECK_OK: 3.0.0`) |
-| V30 Automated Test Suite | `python -m unittest discover -s tests -p "test_*.py" -v` | **PASS** (`13/13` in `4.439s`) |
+| Python Syntax | `python -m py_compile app.py config.py database.py device_auth.py doc_utils.py file_validation.py security.py server.py vault_manager.py whatsapp_service.py tests\test_v31.py` | **PASS** (`PY_COMPILE_OK`) |
+| JavaScript Syntax | `node --check static\app.js` | **PASS** (`NODE_CHECK_OK`) |
+| V31 Automated Suite | `python -m unittest discover -s tests -p "test_*.py" -v` | **PASS** (`13/13` in `13.871s`) |
+| Real Playwright Browser Launch | `test_real_playwright_browser_launch_and_cleanup` | **PASS** (real Chromium/Chrome launched, navigated to `data:text/html`, verified DOM, closed cleanly) |
 
-## 3. Feature & Security Test Matrix (20 Checks)
+## 2. Test Coverage Breakdown
 
-| # | Requirement | Status | Evidence |
+| Category | Test | Result | Notes |
 |---|---|---|---|
-| 1 | Application starts locked | **PASS** | `test_locked_by_default_and_legacy_routes_410` (`vault_locked: true`, `authenticated: false`, `/api/admin/dashboard` returns `423`) |
-| 2 | No dashboard appears before unlocking | **PASS** | Backend returns `423`; frontend renders `#auth-screen` (`showLocked`) with no bypass |
-| 3 | Correct phrase decrypts existing vault | **PASS** | `test_vault_create_folder_encrypt_reopen_and_no_phrase_stored` |
-| 4 | Incorrect phrase fails | **PASS** | `VaultUnlockError` raised via AES-256-GCM tag verification |
-| 5 | Phrase never written to files or logs | **PASS** | Scanned all vault files + `ui_prefs.json` + `/api/admin/vault/status` |
-| 6 | No plaintext phrase or reusable hash in SQLite/vault | **PASS** | Confirmed raw phrase and SHA-256(phrase) absent; `admins`/`admin_sessions`/`access_codes`/`trusted_devices` absent |
-| 7 | No persistent trusted-device token restores access | **PASS** | `test_deprecated_device_auth_cannot_persist`; cookie has no `Max-Age` |
-| 8 | Restart always requires unlocking again | **PASS** | Ephemeral in-memory session cleared on lock/exit; `startup_dialog` runs on every launch |
-| 9 | Folder picker selects parent folder (mocked in CI) | **PASS** | `test_startup_dialog_and_last_folder_preference` + cancel test |
-| 10 | `ND WhatsApp Gateway` folder created correctly | **PASS** | `test_vault_create_folder_encrypt_reopen_and_no_phrase_stored` |
-| 11 | Database & session encrypted at rest | **PASS** | Ciphertext check verifies plaintext markers absent from `vault.db.enc` & `wa_session.tar.enc`; backup download is not plaintext SQLite |
-| 12 | Existing V29 data migrates without loss | **PASS** | `test_safe_v29_migration_purges_old_auth_and_preserves_data` (encrypted backup created, legacy auth tables dropped, app & session preserved) |
-| 13 | Damaged/orphaned vault is never overwritten | **PASS** | `test_damaged_vault_is_never_overwritten` |
-| 14 | WhatsApp QR connection preserved (no forced reload) | **PASS (static)** / **MANUAL LIVE** | `test_whatsapp_no_aggressive_reload`; real phone scan requires authorized account |
-| 15 | WhatsApp session survives normal restart inside vault | **PASS (vault)** / **MANUAL LIVE** | Session file round-tripped through `wa_session.tar.enc`; live mobile session requires manual check |
-| 16 | Manual & API text sending | **PASS (route)** / **MANUAL LIVE** | Live send requires authenticated WhatsApp Web session |
-| 17 | Manual & API multipart attachment sending | **PASS (mocked WA)** | `test_full_unlocked_api_keys_multipart_inbox_webhooks_and_lock` (PDF `200`, duplicate prevented) |
-| 18 | API key validation & regeneration | **PASS** | Old key returns `401` immediately after regeneration |
-| 19 | Inbox & history | **PASS (DB/API)** / **MANUAL LIVE** | Real outgoing record saved in Inbox; live incoming polling requires active WhatsApp session |
-| 20 | Clean shutdown & vault lock | **PASS** | `v.lock(save=True)` removes temp runtime dir; `/api/admin/auth/lock` clears memory sessions & returns `423` on next call |
+| Version & Config | `test_version_is_3_1_0` | **PASS** | `VERSION == config.APP_VERSION == "3.1.0"` |
+| Auth & UX Guards | `test_legacy_auth_removed_and_v31_ux_guards_present` | **PASS** | Verifies no legacy forms, `_cloudLoginInFlight`, toast dedup, `_activeModalTimer`, `_connectReqBusy`, `401` vs `423`, `.onrender.com` hint, `last_error_category` |
+| Browser Honesty | `test_no_fake_user_agent_or_stealth_flag` | **PASS** | No hardcoded `Chrome/131.0.0.0`, no `AutomationControlled`, live `SingletonLock` PID check, binary detection |
+| Binary Detection | `test_binary_detection_rejects_empty_chromium_dir` | **PASS** | Rejects empty `chromium-*` folder; finds actual executable |
+| Device Auth Removed | `test_deprecated_device_auth_disabled` | **PASS** | `save_local_device_token()` raises `RuntimeError`; loader returns `None` |
+| Security & Files | `test_security_redaction_and_file_validation` | **PASS** | Redacts Bearer tokens/API keys; PDF/EXE validation; Invoice PDF |
+| Vault & Crypto | `test_vault_encrypt_reopen_no_phrase_and_wrong_phrase_safe` | **PASS** | No phrase or SHA-256(phrase) on disk; wrong phrase rejected safely without modifying files |
+| Vault Safety | `test_damaged_vault_never_overwritten` | **PASS** | Corrupt `vault_meta.json` never overwritten |
+| V29 Migration | `test_safe_v29_migration` | **PASS** | Drops legacy `admins`/`trusted_devices`; preserves app & session |
+| Cloud Fail-Closed | `test_cloud_missing_and_wrong_secret_fail_closed` | **PASS** | Missing or wrong `ND_VAULT_PASSPHRASE` stops safely without modifying existing vault |
+| Cloud Sessions & Restart | `test_cloud_session_survives_restart_and_logout_is_isolated` | **PASS** | `HttpOnly; SameSite=Lax; Secure; Max-Age=` behind `X-Forwarded-Proto: https`; hashed in encrypted `cloud_sessions` table; survives restart; Browser A logout leaves Browser B & shared vault online; `/api/admin/auth/lock` blocked (`403`); `/api/diagnostics` returns non-secret fields |
+| Locked API v1 & Messaging | `test_locked_api_v1_423_and_multipart_idempotency_and_webhooks` | **PASS** | `/api/v1/account/status` returns `423` when locked; multipart PDF `200`; duplicate `Idempotency-Key` prevented; signed inbound webhook `200` |
+| Real Browser Engine | `test_real_playwright_browser_launch_and_cleanup` | **PASS** | Real Playwright persistent context launched and shut down cleanly |
 
-## 4. Honest Security & Operational Limitations
+## 3. Not Verified Locally (Honest Disclosure)
 
-- Python immutable `str`/`bytes` objects may briefly remain in process memory before garbage collection; the master key itself is stored in a mutable `bytearray` and zeroed on lock/shutdown.
-- SQLite and Chromium require working files on disk while running. A restricted temporary directory (`nd_vaultrun_*`) is used and cleaned on clean exit (plus dead-PID cleanup on next launch), but unexpected power loss or SSD wear-leveling prevents guaranteeing physical erasure.
-- Live WhatsApp QR scan, pairing code, real text/attachment sending, and GitHub Actions run status (`gh` plugin not authenticated locally) require manual verification.
+- **Live WhatsApp Web QR scan, pairing code, real text/attachment sending, and incoming chat polling:** **NOT VERIFIED** — requires an authorized WhatsApp mobile account.
+- **Live Render container deployment & runtime logs:** **NOT VERIFIED** — requires redeploying `main` on Render with `ND_VAULT_PASSPHRASE` set and persistent disk mounted at `/data`.
+- **GitHub Actions workflow status:** Local `gh` plugin is not authenticated; CI configuration is updated in `.github/workflows/ci.yml`.
+
+## 4. V28 EXE Protection
+
+- `exe/NDWhatsAppGateway_v28.exe` — Size `76265790` bytes, SHA-256 `18A84693CF9BD3BFAC3DCBE06D6E4D59645BFF29C285068C37124BAA4D9183C7` (unchanged).

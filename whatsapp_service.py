@@ -35,6 +35,7 @@ from typing import Any, Callable
 
 from config import RUNTIME_DIR, WA_SESSION_DIR
 from file_validation import validate_attachment as _fv_validate_attachment
+from security import redact_secrets
 
 PREVIEW_DEADLINE_SECONDS = 30
 CONFIRMATION_DEADLINE_SECONDS = 40
@@ -61,15 +62,72 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _find_playwright_chromium_binary(root: Path) -> Path | None:
+    """Locate a real executable browser binary inside a Playwright browsers directory."""
+    patterns = (
+        "chromium*/chrome-linux/chrome",
+        "chromium*/chrome-linux64/chrome",
+        "chromium_headless_shell*/chrome-linux/headless_shell",
+        "chromium_headless_shell*/chrome-headless-shell-linux64/chrome-headless-shell",
+        "chromium*/chrome-win/chrome.exe",
+        "chromium*/chrome-win64/chrome.exe",
+        "chromium_headless_shell*/chrome-win/headless_shell.exe",
+        "chromium*/chrome-mac*/Chromium.app/Contents/MacOS/Chromium",
+    )
+    for pat in patterns:
+        try:
+            for candidate in sorted(root.glob(pat)):
+                if candidate.is_file():
+                    return candidate
+        except Exception:
+            continue
+    return None
+
+
+def _is_singleton_lock_active(lock_path: Path) -> bool:
+    """Return True if a Chromium SingletonLock symlink references a live PID."""
+    try:
+        if not lock_path.is_symlink():
+            return False
+        target = os.readlink(str(lock_path))
+        # Chromium encodes SingletonLock symlink target as "<hostname>-<pid>"
+        if "-" not in target:
+            return False
+        pid_str = target.rsplit("-", 1)[-1].strip()
+        if not pid_str.isdigit():
+            return False
+        pid = int(pid_str)
+        if pid <= 0:
+            return False
+        if os.name == "nt":
+            return False
+        try:
+            os.kill(pid, 0)
+            return True
+        except OSError:
+            return False
+    except Exception:
+        return False
+
+
+def _free_disk_mb(path: Path) -> int | None:
+    try:
+        target = path if path.exists() else path.parent
+        usage = shutil.disk_usage(str(target))
+        return int(usage.free // (1024 * 1024))
+    except Exception:
+        return None
+
+
 def detect_available_browser() -> dict[str, Any]:
-    """Detect whether Playwright and a real Chrome/Edge/Chromium binary exist."""
+    """Detect whether Playwright and a real Chrome/Edge/Chromium executable binary exist."""
     playwright_ok = False
     playwright_err = None
     try:
         import playwright.sync_api  # noqa: F401
         playwright_ok = True
     except Exception as exc:
-        playwright_err = str(exc)
+        playwright_err = redact_secrets(str(exc))
 
     candidates = [
         ("chrome", Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe")),
@@ -86,7 +144,7 @@ def detect_available_browser() -> dict[str, Any]:
         if path.is_file() and not any(x["channel"] == channel for x in found):
             found.append({"channel": channel, "path": str(path)})
 
-    # Check Playwright's bundled chromium cache (Windows + Linux + Docker/Render /ms-playwright)
+    # Check Playwright's bundled chromium cache for an ACTUAL executable binary (not just folder name)
     pw_roots = [
         Path("/ms-playwright"),
         Path.home() / ".cache" / "ms-playwright",
@@ -100,9 +158,10 @@ def detect_available_browser() -> dict[str, Any]:
 
     for root in pw_roots:
         try:
-            if root.is_dir() and any(root.glob("chromium*")):
-                if not any(x["channel"] == "chromium" for x in found):
-                    found.append({"channel": "chromium", "path": str(root)})
+            if root.is_dir():
+                exe = _find_playwright_chromium_binary(root)
+                if exe is not None and not any(x["channel"] == "chromium" for x in found):
+                    found.append({"channel": "chromium", "path": str(exe)})
         except Exception:
             continue
 
@@ -143,15 +202,17 @@ class WhatsAppWebService:
         self._seen_incoming_ids: set[str] = set()
 
         self._lock = threading.RLock()
+        self._connect_inflight = False
         self._cmd_queue: queue.Queue[_Command] = queue.Queue()
         self._stop_event = threading.Event()
         self._worker: threading.Thread | None = None
 
         self._env_info = detect_available_browser()
         self._state: dict[str, Any] = {
-            "connection_status": "disconnected",  # disconnected | launching | qr_ready | pairing_ready | authenticating | connected | reconnecting | session_expired | error
+            "connection_status": "disconnected",  # disconnected | starting | browser_ready | loading_whatsapp | qr_ready | pairing_ready | authenticating | connected | reconnecting | session_expired | error
             "session_status": "inactive",         # inactive | pending_qr | pending_pairing | active | expired | logged_out | error
             "reconnection_status": "idle",        # idle | attempting | connected | failed
+            "browser_launch_state": "idle",       # idle | launching | launched | crashed | failed | closed
             "connected": False,
             "qr_data_url": None,
             "qr_updated_at": None,
@@ -161,16 +222,20 @@ class WhatsAppWebService:
             "connected_at": None,
             "last_checked_at": None,
             "last_error": None,
+            "last_error_category": "none",
+            "last_error_retryable": False,
+            "connect_attempts": 0,
             "browser_channel": None,
             "browser_engine_ready": self._env_info["ready"],
             "available_browsers": self._env_info["browsers"],
             "playwright_installed": self._env_info["playwright_installed"],
             "session_dir_exists": self.session_dir.exists(),
+            "session_dir_writable": os.access(str(self.session_dir), os.W_OK),
             "session_has_data": any(self.session_dir.iterdir()) if self.session_dir.exists() else False,
             "unofficial_notice": UNOFFICIAL_NOTICE,
             "events": [],
         }
-        self._add_event("info", "Gateway V30 initialized. WhatsApp session is currently disconnected.")
+        self._add_event("info", "Gateway V31 initialized. WhatsApp session is currently disconnected.")
 
     # ---------- State Helpers ----------
 
@@ -203,9 +268,33 @@ class WhatsAppWebService:
             snap = dict(self._state)
             snap["events"] = list(self._state["events"])
             snap["connected"] = snap.get("connection_status") == "connected"
+            snap["worker_alive"] = bool(self._worker is not None and self._worker.is_alive())
+            snap["connect_in_flight"] = bool(self._connect_inflight)
+            snap["session_dir_writable"] = os.access(str(self.session_dir), os.W_OK) if self.session_dir.exists() else False
             if not include_qr:
                 snap["qr_data_url"] = None
             return snap
+
+    def get_diagnostics(self) -> dict[str, Any]:
+        """Return strictly non-secret operational diagnostics for health & troubleshooting."""
+        with self._lock:
+            worker_alive = bool(self._worker is not None and self._worker.is_alive())
+            return {
+                "browser_engine_ready": bool(self._state.get("browser_engine_ready")),
+                "playwright_installed": bool(self._state.get("playwright_installed")),
+                "available_browser_channels": [b.get("channel") for b in (self._state.get("available_browsers") or [])],
+                "browser_channel": self._state.get("browser_channel"),
+                "browser_launch_state": self._state.get("browser_launch_state", "idle"),
+                "whatsapp_connection_status": self._state.get("connection_status", "disconnected"),
+                "session_status": self._state.get("session_status", "inactive"),
+                "worker_alive": worker_alive,
+                "connect_in_flight": bool(self._connect_inflight),
+                "connect_attempts": int(self._state.get("connect_attempts") or 0),
+                "session_dir_writable": os.access(str(self.session_dir), os.W_OK) if self.session_dir.exists() else False,
+                "free_disk_mb": _free_disk_mb(self.session_dir),
+                "last_error_category": self._state.get("last_error_category", "none"),
+                "last_error_retryable": bool(self._state.get("last_error_retryable", False)),
+            }
 
     def is_connected(self) -> bool:
         with self._lock:
@@ -258,14 +347,33 @@ class WhatsAppWebService:
         )
         if not self._env_info["ready"]:
             msg = (
-                "No supported browser engine available for real WhatsApp Web QR authentication. "
+                "No supported browser executable available for real WhatsApp Web QR authentication. "
                 "Install Playwright and Google Chrome, Edge, or Chromium on this host."
             )
             self._set_state(
                 connection_status="error",
                 session_status="error",
                 reconnection_status="failed",
+                browser_launch_state="failed",
                 last_error=msg,
+                last_error_category="browser_missing",
+                last_error_retryable=False,
+                qr_data_url=None,
+                pairing_code=None,
+            )
+            self._add_event("error", msg)
+            return self.get_status(include_qr=True)
+
+        if not os.access(str(self.session_dir), os.W_OK):
+            msg = "WhatsApp session profile directory is not writable. Check disk mount permissions."
+            self._set_state(
+                connection_status="error",
+                session_status="error",
+                reconnection_status="failed",
+                browser_launch_state="failed",
+                last_error=msg,
+                last_error_category="profile_not_writable",
+                last_error_retryable=False,
                 qr_data_url=None,
                 pairing_code=None,
             )
@@ -274,6 +382,8 @@ class WhatsAppWebService:
 
         with self._lock:
             cur = self._state["connection_status"]
+            if self._connect_inflight:
+                return self.get_status(include_qr=True)
             if not force_new and cur in (
                 "connected",
                 "starting",
@@ -283,8 +393,11 @@ class WhatsAppWebService:
                 "qr_ready",
                 "pairing_ready",
                 "authenticating",
+                "reconnecting",
             ):
                 return self.get_status(include_qr=True)
+            self._connect_inflight = True
+            attempts = int(self._state.get("connect_attempts") or 0) + 1
 
         try:
             self._set_setting({"wa_desired_connected": "true"})
@@ -295,23 +408,33 @@ class WhatsAppWebService:
             connection_status="starting",
             session_status="pending_qr",
             reconnection_status="attempting",
+            browser_launch_state="launching",
+            connect_attempts=attempts,
             last_error=None,
+            last_error_category="none",
+            last_error_retryable=True,
             qr_data_url=None,
             pairing_code=None,
         )
-        self._add_event("info", "Queued WhatsApp Web browser launch in background worker...")
+        self._add_event("info", f"Queued WhatsApp Web browser launch (attempt {attempts})...")
         if wait:
             try:
-                self._dispatch("connect", {"force_new": bool(force_new)}, timeout=35.0)
+                self._dispatch("connect", {"force_new": bool(force_new)}, timeout=45.0)
             except Exception as exc:
-                err = f"Failed to start WhatsApp Web session: {exc}"
+                err = redact_secrets(f"Failed to start WhatsApp Web session: {exc}")
                 self._set_state(
                     connection_status="error",
                     session_status="error",
                     reconnection_status="failed",
+                    browser_launch_state="failed",
                     last_error=err,
+                    last_error_category="launch_failed",
+                    last_error_retryable=True,
                 )
                 self._add_event("error", err)
+            finally:
+                with self._lock:
+                    self._connect_inflight = False
         else:
             self._ensure_worker()
             cmd = _Command(action="connect", payload={"force_new": bool(force_new)})
@@ -546,15 +669,30 @@ class WhatsAppWebService:
             }
 
     def shutdown(self) -> None:
-        """Cleanly terminate browser context and Playwright driver on app exit."""
+        """Cleanly terminate browser context, drain pending commands, and stop Playwright."""
         self._stop_event.set()
         with self._lock:
-            alive = self._worker is not None and self._worker.is_alive()
-        if alive:
+            self._connect_inflight = False
+            worker = self._worker
+            alive = worker is not None and worker.is_alive()
+        if alive and worker is not None:
             try:
                 self._dispatch("disconnect", {"clear_session": False}, timeout=10.0)
             except Exception:
                 pass
+            try:
+                worker.join(timeout=5.0)
+            except Exception:
+                pass
+        # Unblock any leftover queued callers
+        while True:
+            try:
+                pending = self._cmd_queue.get_nowait()
+                pending.error = "WhatsApp worker shut down."
+                pending.event.set()
+            except queue.Empty:
+                break
+        self._set_state(browser_launch_state="closed")
 
     def _clear_session_dir(self) -> None:
         try:
@@ -593,12 +731,14 @@ class WhatsAppWebService:
         auth_sync_started_at: float | None = None
         auth_sync_warned = False
         qr_ever_shown = False
+        missed_auth_checks = 0
 
         def close_browser() -> None:
-            nonlocal context, page, pw, qr_ever_shown, auth_sync_started_at, auth_sync_warned
+            nonlocal context, page, pw, qr_ever_shown, auth_sync_started_at, auth_sync_warned, missed_auth_checks
             qr_ever_shown = False
             auth_sync_started_at = None
             auth_sync_warned = False
+            missed_auth_checks = 0
             try:
                 if context is not None:
                     context.close()
@@ -621,7 +761,21 @@ class WhatsAppWebService:
             if force_new:
                 self._clear_session_dir()
             self.session_dir.mkdir(parents=True, exist_ok=True)
-            # Clean stale Chromium lock files (critical on Render/Docker container restarts)
+            # Only clean stale Chromium lock files if NO live process owns SingletonLock!
+            singleton_lock = self.session_dir / "SingletonLock"
+            if _is_singleton_lock_active(singleton_lock):
+                err_msg = "WhatsApp browser profile is currently in use by another live process."
+                self._set_state(
+                    connection_status="error",
+                    session_status="error",
+                    reconnection_status="failed",
+                    browser_launch_state="failed",
+                    last_error=err_msg,
+                    last_error_category="profile_locked",
+                    last_error_retryable=True,
+                )
+                self._add_event("error", err_msg)
+                raise RuntimeError(err_msg)
             for lock_name in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
                 lock_path = self.session_dir / lock_name
                 try:
@@ -630,65 +784,96 @@ class WhatsAppWebService:
                 except Exception:
                     pass
             channel = self._pick_browser_channel()
-            # Match settings key 'wa_headless' (default True)
             headless_setting = (self._setting("wa_headless", "true") or "true").strip().lower()
             headless = headless_setting in ("1", "true", "yes")
 
-            pw = sync_playwright().start()
-            launch_kwargs: dict[str, Any] = {
-                "user_data_dir": str(self.session_dir),
-                "headless": headless,
-                "args": [
-                    "--no-sandbox",
-                    "--disable-setuid-sandbox",
-                    "--disable-dev-shm-usage",
-                    "--disable-gpu",
-                    "--disable-software-rasterizer",
-                    "--disable-extensions",
-                    "--disable-background-networking",
-                    "--disable-default-apps",
-                    "--disable-sync",
-                    "--no-first-run",
-                    "--disable-blink-features=AutomationControlled",
-                ],
-                "viewport": {"width": 1280, "height": 860},
-                "user_agent": (
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) "
-                    "Chrome/131.0.0.0 Safari/537.36"
-                ),
-            }
-            if channel:
-                launch_kwargs["channel"] = channel
+            try:
+                pw = sync_playwright().start()
+                launch_kwargs: dict[str, Any] = {
+                    "user_data_dir": str(self.session_dir),
+                    "headless": headless,
+                    "args": [
+                        "--no-sandbox",
+                        "--disable-setuid-sandbox",
+                        "--disable-dev-shm-usage",
+                        "--disable-gpu",
+                        "--disable-extensions",
+                        "--disable-background-networking",
+                        "--disable-default-apps",
+                        "--disable-sync",
+                        "--no-first-run",
+                    ],
+                    "viewport": {"width": 1280, "height": 860},
+                }
+                if channel:
+                    launch_kwargs["channel"] = channel
 
-            context = pw.chromium.launch_persistent_context(**launch_kwargs)
-            page = context.pages[0] if context.pages else context.new_page()
+                context = pw.chromium.launch_persistent_context(**launch_kwargs)
+                page = context.pages[0] if context.pages else context.new_page()
+            except Exception as launch_exc:
+                # Guarantee zero orphaned partial browser/playwright resources on launch failure
+                close_browser()
+                err_msg = redact_secrets(f"Browser failed to launch: {launch_exc}")
+                self._set_state(
+                    connection_status="error",
+                    session_status="error",
+                    reconnection_status="failed",
+                    browser_launch_state="failed",
+                    last_error=err_msg,
+                    last_error_category="launch_failed",
+                    last_error_retryable=True,
+                )
+                self._add_event("error", err_msg)
+                raise
+
             self._set_state(
                 browser_channel=channel or "chromium",
+                browser_launch_state="launched",
                 connection_status="browser_ready",
                 session_status="pending_qr",
                 reconnection_status="attempting",
                 last_error=None,
+                last_error_category="none",
+                last_error_retryable=True,
                 qr_data_url=None,
                 pairing_code=None,
             )
             self._add_event(
                 "info",
-                f"Browser ({channel or 'chromium'}, headless={headless}) ready. Loading web.whatsapp.com...",
+                f"Browser ({channel or 'chromium'}, headless={headless}) launched. Loading web.whatsapp.com...",
             )
             self._set_state(connection_status="loading_whatsapp")
-            try:
-                page.goto("https://web.whatsapp.com", wait_until="domcontentloaded", timeout=60000)
-            except Exception as nav_exc:
-                err_msg = f"Failed to load web.whatsapp.com: {nav_exc}"
+
+            # Bounded retry with exponential backoff (max 2 attempts) for transient navigation failures
+            last_nav_exc: Exception | None = None
+            for attempt in range(1, 3):
+                if self._stop_event.is_set():
+                    close_browser()
+                    return
+                try:
+                    page.goto("https://web.whatsapp.com", wait_until="domcontentloaded", timeout=60000)
+                    last_nav_exc = None
+                    break
+                except Exception as nav_exc:
+                    last_nav_exc = nav_exc
+                    if attempt < 2:
+                        backoff = 2 * attempt
+                        self._add_event("warning", f"Navigation attempt {attempt} failed; retrying in {backoff}s...")
+                        time.sleep(backoff)
+            if last_nav_exc is not None:
+                close_browser()
+                err_msg = redact_secrets(f"Failed to load web.whatsapp.com: {last_nav_exc}")
                 self._set_state(
                     connection_status="error",
                     session_status="error",
                     reconnection_status="failed",
+                    browser_launch_state="failed",
                     last_error=err_msg,
+                    last_error_category="navigation_failed",
+                    last_error_retryable=True,
                 )
                 self._add_event("error", err_msg)
-                raise
+                raise last_nav_exc
 
         def is_authenticated() -> bool:
             """Fast single-roundtrip DOM check for live authenticated WhatsApp Web session."""
@@ -787,7 +972,7 @@ class WhatsAppWebService:
                 return None
 
         def inspect_page() -> None:
-            nonlocal page, auth_sync_started_at, auth_sync_warned, qr_ever_shown
+            nonlocal page, auth_sync_started_at, auth_sync_warned, qr_ever_shown, missed_auth_checks
             if page is None or page.is_closed():
                 with self._lock:
                     was_active = self._state["connection_status"] not in ("disconnected", "error")
@@ -796,7 +981,10 @@ class WhatsAppWebService:
                         connection_status="error",
                         session_status="error",
                         reconnection_status="failed",
+                        browser_launch_state="crashed",
                         last_error="WhatsApp Web browser window closed unexpectedly.",
+                        last_error_category="browser_closed",
+                        last_error_retryable=True,
                         qr_data_url=None,
                         pairing_code=None,
                     )
@@ -807,6 +995,7 @@ class WhatsAppWebService:
                 if is_authenticated():
                     auth_sync_started_at = None
                     auth_sync_warned = False
+                    missed_auth_checks = 0
                     with self._lock:
                         was_connected = self._state["connection_status"] == "connected"
                         connected_at = self._state["connected_at"] or _utc_now()
@@ -814,11 +1003,14 @@ class WhatsAppWebService:
                         connection_status="connected",
                         session_status="active",
                         reconnection_status="connected",
+                        browser_launch_state="launched",
                         qr_data_url=None,
                         qr_updated_at=None,
                         pairing_code=None,
                         connected_at=connected_at,
                         last_error=None,
+                        last_error_category="none",
+                        last_error_retryable=False,
                     )
                     if not was_connected:
                         self._add_event("success", "Real WhatsApp Web session authenticated and connected.")
@@ -915,23 +1107,27 @@ class WhatsAppWebService:
                 auth_sync_started_at = None
                 auth_sync_warned = False
 
-                # 4. If previously connected and markers vanished, mark reconnecting
+                # 4. If previously connected and markers vanished for 2 consecutive polls, mark reconnecting
                 with self._lock:
                     cur_status = self._state["connection_status"]
                 if cur_status == "connected":
-                    self._set_state(
-                        connection_status="reconnecting",
-                        session_status="pending_qr",
-                        reconnection_status="attempting",
-                    )
-                    self._add_event("warning", "WhatsApp Web session disconnected; attempting to re-verify...")
+                    missed_auth_checks += 1
+                    if missed_auth_checks >= 2:
+                        self._set_state(
+                            connection_status="reconnecting",
+                            session_status="pending_qr",
+                            reconnection_status="attempting",
+                        )
+                        self._add_event("warning", "WhatsApp Web session disconnected; attempting to re-verify...")
 
             except Exception as exc:
                 self._set_state(
                     connection_status="error",
                     session_status="error",
                     reconnection_status="failed",
-                    last_error=f"Session monitor error: {exc}",
+                    last_error=redact_secrets(f"Session monitor error: {exc}"),
+                    last_error_category="session_error",
+                    last_error_retryable=True,
                 )
 
         def do_pairing_code(phone_digits: str) -> dict[str, Any]:
@@ -1686,10 +1882,15 @@ class WhatsAppWebService:
             if cmd is not None:
                 try:
                     if cmd.action == "connect":
-                        open_browser(force_new=bool(cmd.payload.get("force_new")))
-                        cmd.result = True
+                        try:
+                            open_browser(force_new=bool(cmd.payload.get("force_new")))
+                            cmd.result = True
+                        finally:
+                            with self._lock:
+                                self._connect_inflight = False
                     elif cmd.action == "disconnect":
                         close_browser()
+                        self._set_state(browser_launch_state="closed")
                         cmd.result = True
                         cmd.event.set()
                         return
@@ -1718,14 +1919,19 @@ class WhatsAppWebService:
                     else:
                         cmd.error = f"Unknown action: {cmd.action}"
                 except Exception as exc:
-                    cmd.error = str(exc)
+                    safe_err = redact_secrets(str(exc))
+                    cmd.error = safe_err
+                    with self._lock:
+                        cur_cat = self._state.get("last_error_category") or "none"
                     self._set_state(
                         connection_status="error",
                         session_status="error",
                         reconnection_status="failed",
-                        last_error=str(exc),
+                        last_error=safe_err,
+                        last_error_category=cur_cat if cur_cat != "none" else "worker_error",
+                        last_error_retryable=True,
                     )
-                    self._add_event("error", f"Worker error ({cmd.action}): {exc}")
+                    self._add_event("error", f"Worker error ({cmd.action}): {safe_err}")
                 finally:
                     cmd.event.set()
 

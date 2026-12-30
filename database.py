@@ -181,6 +181,15 @@ class Database:
                     created_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS cloud_sessions (
+                    token_hash TEXT PRIMARY KEY,
+                    created_at TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    ip_address TEXT NOT NULL DEFAULT '',
+                    user_agent TEXT NOT NULL DEFAULT '',
+                    revoked_at TEXT
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_messages_created ON messages(created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_messages_app ON messages(app_id, created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_otps_recipient ON otps(recipient, created_at DESC);
@@ -246,7 +255,66 @@ class Database:
             rows = self._conn.execute(sql, params).fetchall()
             return [dict(r) for r in rows]
 
-    # ---------- Lifecycle & Integrity (V30 Vault) ----------
+    # ---------- Lifecycle & Integrity (V30/V31 Vault) ----------
+
+    def create_cloud_session(
+        self,
+        token_hash: str,
+        ttl_hours: int = 24,
+        ip_address: str = "",
+        user_agent: str = "",
+    ) -> dict[str, Any]:
+        """Store a SHA-256 hashed, expiring, revocable hosted browser session inside the encrypted vault DB."""
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+        expires = (now_dt + timedelta(hours=max(1, min(168, int(ttl_hours))))).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.execute(
+            """
+            INSERT OR REPLACE INTO cloud_sessions (token_hash, created_at, expires_at, ip_address, user_agent, revoked_at)
+            VALUES (?, ?, ?, ?, ?, NULL)
+            """,
+            (token_hash, now, expires, (ip_address or "")[:64], (user_agent or "")[:160]),
+        )
+        return {
+            "username": "owner",
+            "full_name": "Vault Owner",
+            "created_at": now,
+            "expires_at": expires,
+            "ip": (ip_address or "")[:64],
+            "user_agent": (user_agent or "")[:160],
+        }
+
+    def get_cloud_session(self, token_hash: str) -> dict[str, Any] | None:
+        now = utc_now_iso()
+        row = self.query_one(
+            "SELECT created_at, expires_at, ip_address, user_agent FROM cloud_sessions "
+            "WHERE token_hash = ? AND revoked_at IS NULL AND expires_at > ?",
+            (token_hash, now),
+        )
+        if not row:
+            return None
+        return {
+            "username": "owner",
+            "full_name": "Vault Owner",
+            "created_at": row["created_at"],
+            "expires_at": row["expires_at"],
+            "ip": row["ip_address"],
+            "user_agent": row["user_agent"],
+        }
+
+    def delete_cloud_session(self, token_hash: str) -> bool:
+        cur = self.execute("DELETE FROM cloud_sessions WHERE token_hash = ?", (token_hash,))
+        return cur.rowcount > 0
+
+    def delete_all_cloud_sessions(self) -> None:
+        self.execute("DELETE FROM cloud_sessions")
+
+    def purge_expired_cloud_sessions(self) -> int:
+        cur = self.execute(
+            "DELETE FROM cloud_sessions WHERE revoked_at IS NOT NULL OR expires_at <= ?",
+            (utc_now_iso(),),
+        )
+        return cur.rowcount
 
     def verify_integrity(self) -> bool:
         with self._lock:

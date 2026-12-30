@@ -32,6 +32,7 @@ from config import (
     APP_VERSION,
     AUTO_OPEN_BROWSER,
     BRAND_NAME,
+    CLOUD_SNAPSHOT_INTERVAL_SECONDS,
     HOST,
     HOSTED_VAULT_PASSPHRASE,
     LEGACY_V29_DATA_DIR,
@@ -195,6 +196,13 @@ def main() -> None:
     from whatsapp_service import WhatsAppWebService
 
     db = Database(vault.db_path)
+    if OPERATING_MODE == "cloud":
+        try:
+            purged = db.purge_expired_cloud_sessions()
+            if purged:
+                print(f"[INFO] Purged {purged} expired hosted session(s).")
+        except Exception:
+            pass
 
     ctx_ref: dict[str, GatewayContext] = {}
     shutdown_event = threading.Event()
@@ -285,6 +293,18 @@ def main() -> None:
     ctx_ref["ctx"] = ctx
     server = create_server(HOST, PORT, ctx)
     server_ref["server"] = server
+
+    # Periodic encrypted vault snapshot in hosted cloud mode (protects against sudden OOM/crash)
+    if OPERATING_MODE == "cloud":
+        def _periodic_cloud_save() -> None:
+            while not shutdown_event.wait(CLOUD_SNAPSHOT_INTERVAL_SECONDS):
+                if not ctx.vault_unlocked or not vault.unlocked:
+                    return
+                try:
+                    vault.save_encrypted()
+                except Exception as exc:
+                    print(f"[WARNING] Periodic encrypted vault snapshot failed: {exc}")
+        threading.Thread(target=_periodic_cloud_save, name="ND-Cloud-Vault-Sync", daemon=True).start()
 
     # Restore previously connected WhatsApp session ONLY after vault unlock
     if (

@@ -1,13 +1,18 @@
-# ND WhatsApp Gateway — Naidu Digital (V30 / v3.0.0 Source-Only)
+# ND WhatsApp Gateway — Naidu Digital (V31 / v3.1.0 Source-Only)
 
-Independent local & cloud-ready WhatsApp integration gateway featuring **every-launch private-phrase unlock**, **AES-256-GCM + scrypt encrypted vault storage** inside a user-selected `ND WhatsApp Gateway` folder, **zero persistent trusted-device bypasses**, **zero GitHub login requirements**, safe **V29 → V30 migration**, API key management (generate, regenerate, revoke, server-side connection test), **multipart/form-data** attachment uploads, real **Inbox & Conversations**, **HMAC-SHA256 signed Webhooks & Events**, bulk Excel sending, PDF invoice generation, OTP send/verify, and real QR-based WhatsApp Web session management.
+Independent local & cloud-ready WhatsApp integration gateway featuring **every-launch private-phrase unlock (local)**, **hosted vault sign-in with expiring revocable encrypted sessions (Render/cloud)**, **AES-256-GCM + scrypt encrypted vault storage**, **single-flight hardened Playwright WhatsApp worker**, **non-secret `/api/diagnostics` endpoint**, **zero GitHub login requirements**, API key management (generate, regenerate, revoke, server-side connection test), **multipart/form-data** attachment uploads, real **Inbox & Conversations**, **HMAC-SHA256 signed Webhooks & Events**, bulk Excel sending, PDF invoice generation, and OTP send/verify.
 
 > **Important Scope & Security Notices:**
-> - **V28 Windows EXE is untouched:** V30 is strictly a **source-code update**. The working `exe/NDWhatsAppGateway_v28.exe` remains completely separate and unmodified.
-> - **Every-Launch Unlock (Zero Bypass):** There is no create-phrase web screen, no skip/guest button, no remember-me, no 10-year auth cookie, and no trusted-device token restoration. Every launch prompts for the private phrase in a native masked dialog and then opens the native folder picker.
-> - **Phrase Never Stored:** The literal private phrase is never written to source code, SQLite, `.env`, JSON, browser storage, logs, or Git. It derives a 256-bit key in memory using `hashlib.scrypt` with a random 32-byte salt; vault verification uses an **AES-256-GCM encrypted verification record** (never a plaintext phrase or reusable hash).
-> - **Temporary Working Runtime Limitation (Honest Disclosure):** SQLite and Chromium require normal filesystem paths while actively running. When unlocked, V30 decrypts working copies into a restricted OS temporary directory (`nd_vaultrun_*`, user-only ACL/chmod `0700` best-effort), re-encrypts them atomically on clean lock/shutdown, and removes leftover dead-PID temp directories on the next launch. However, unexpected power loss, hard crashes, Python immutable RAM copies, and SSD wear-leveling prevent guaranteeing physical erasure after an abnormal shutdown.
-> - **No Meta Cloud API required.** Real WhatsApp Web QR authentication uses Playwright + Chrome/Edge/Chromium for authorized testing only.
+> - **V28 Windows EXE is untouched:** V31 is strictly a **source-code update**. The working `exe/NDWhatsAppGateway_v28.exe` remains completely separate and unmodified.
+> - **Hosted Mode (`cloud` / Render):** Unlocks `/data/ND WhatsApp Gateway` using `ND_DATA_DIR=/data` and `ND_VAULT_PASSPHRASE` env vars (no Windows dialogs). Browser sign-in verifies against the vault's AES-256-GCM verifier record and persists **SHA-256 hashed, expiring (24h default), revocable** sessions inside `cloud_sessions` in the encrypted vault DB. Signing out ends only that browser's session — the shared Render gateway, vault, and WhatsApp session remain online.
+> - **Local Desktop Mode (`local`):** Every launch prompts for the private phrase in a native masked dialog and opens the native folder picker (`ND WhatsApp Gateway`). Sessions stay strictly ephemeral in memory and lock on exit.
+> - **Phrase Never Stored:** Never written to source, SQLite, `.env`, JSON, browser storage, logs, or Git.
+> - **No Meta Cloud API required.** Real WhatsApp Web QR authentication uses Playwright + genuine Chrome/Edge/Chromium (no hardcoded fake user-agent or stealth evasion).
+
+## Diagnostics & Health Endpoints
+
+- `GET /api/health` — Lightweight Render health check (always responds when HTTP server is ready, without requiring WhatsApp to be connected).
+- `GET /api/diagnostics` (alias `/api/health/diagnostics`) — Strictly non-secret operational diagnostics (`operating_mode`, `vault.unlocked`, `whatsapp.browser_engine_ready`, `browser_launch_state`, `worker_alive`, `session_dir_writable`, `free_disk_mb`, `last_error_category`, `last_error_retryable`, `uptime_seconds`).
 
 ## V30 Startup Flow (Local Windows Source Mode)
 

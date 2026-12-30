@@ -28,6 +28,7 @@ from config import (
     APP_NAME,
     APP_VERSION,
     BRAND_NAME,
+    CLOUD_SESSION_TTL_HOURS,
     MAX_BODY_BYTES,
     OPERATING_MODE,
     PUBLIC_BASE_URL,
@@ -91,6 +92,12 @@ class GatewayContext:
 
     def create_memory_session(self, user_agent: str = "", ip: str = "") -> str:
         raw_tok, tok_hash = generate_session_token()
+        if self.operating_mode == "cloud":
+            # Persist SHA-256 hashed, expiring, revocable session inside encrypted vault DB
+            rec = self.db.create_cloud_session(tok_hash, ttl_hours=CLOUD_SESSION_TTL_HOURS, ip_address=ip, user_agent=user_agent)
+            with self._sess_lock:
+                self._sessions[tok_hash] = rec
+            return raw_tok
         with self._sess_lock:
             self._sessions[tok_hash] = {
                 "username": "owner",
@@ -106,18 +113,38 @@ class GatewayContext:
             return None
         tok_hash = hash_token(raw_token)
         with self._sess_lock:
-            return self._sessions.get(tok_hash)
+            cached = self._sessions.get(tok_hash)
+        if cached:
+            if self.operating_mode == "cloud" and cached.get("expires_at") and cached["expires_at"] <= utc_now_iso():
+                self.delete_memory_session(raw_token)
+                return None
+            return cached
+        if self.operating_mode == "cloud":
+            rec = self.db.get_cloud_session(tok_hash)
+            if rec:
+                with self._sess_lock:
+                    self._sessions[tok_hash] = rec
+                return rec
+        return None
 
     def delete_memory_session(self, raw_token: str | None) -> bool:
         if not raw_token:
             return False
         tok_hash = hash_token(raw_token)
         with self._sess_lock:
-            return self._sessions.pop(tok_hash, None) is not None
+            removed = self._sessions.pop(tok_hash, None) is not None
+        if self.operating_mode == "cloud":
+            removed = self.db.delete_cloud_session(tok_hash) or removed
+        return removed
 
     def clear_all_memory_sessions(self) -> None:
         with self._sess_lock:
             self._sessions.clear()
+        if self.operating_mode == "cloud":
+            try:
+                self.db.delete_all_cloud_sessions()
+            except Exception:
+                pass
 
     def get_vault_public_status(self) -> dict[str, Any]:
         if self.vault is not None and hasattr(self.vault, "get_public_status"):
@@ -753,7 +780,30 @@ def make_handler(ctx: GatewayContext):
                         "github_required": False,
                         "uptime_seconds": int(time.monotonic() - ctx.started_at),
                         "whatsapp_status": wa_s["connection_status"],
+                        "worker_alive": bool(wa_s.get("worker_alive")),
                         "meta_cloud_required": False,
+                    },
+                )
+                return
+
+            if path in ("/api/diagnostics", "/api/health/diagnostics") and method == "GET":
+                wa_diag = ctx.wa.get_diagnostics() if hasattr(ctx.wa, "get_diagnostics") else {}
+                v_stat = ctx.get_vault_public_status()
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "service": APP_NAME,
+                        "version": APP_VERSION,
+                        "operating_mode": ctx.operating_mode,
+                        "uptime_seconds": int(time.monotonic() - ctx.started_at),
+                        "vault": {
+                            "unlocked": bool(ctx.vault_unlocked),
+                            "cipher": v_stat.get("cipher", "AES-256-GCM"),
+                            "kdf": v_stat.get("kdf", "scrypt"),
+                            "last_saved_at": v_stat.get("last_saved_at"),
+                        },
+                        "whatsapp": wa_diag,
                     },
                 )
                 return
@@ -1417,12 +1467,17 @@ def make_handler(ctx: GatewayContext):
                 "/api/admin/auth/devices",
                 "/api/admin/access-codes",
             ) or path.startswith("/api/admin/auth/devices/") or path.startswith("/api/admin/access-codes/"):
+                legacy_msg = (
+                    "Legacy authentication and trusted-device endpoints were removed. Use the hosted vault sign-in form."
+                    if ctx.operating_mode == "cloud"
+                    else "Legacy authentication and trusted-device endpoints were removed. Restart the app and unlock via the native vault dialog."
+                )
                 self._send_json(
                     410,
                     {
                         "ok": False,
                         "error": "auth_method_removed",
-                        "message": "Legacy authentication and trusted-device endpoints were removed in V30. Restart the app and unlock via the native vault dialog.",
+                        "message": legacy_msg,
                     },
                 )
                 return
@@ -1526,7 +1581,12 @@ def make_handler(ctx: GatewayContext):
                 if not allowed:
                     self._send_json(
                         429,
-                        {"ok": False, "error": "rate_limit_exceeded", "message": "Too many sign-in attempts. Retry shortly."},
+                        {
+                            "ok": False,
+                            "error": "rate_limit_exceeded",
+                            "message": "Too many sign-in attempts. Retry shortly.",
+                            "retry_after_seconds": retry_after,
+                        },
                         extra_headers={"Retry-After": str(retry_after)},
                     )
                     return
@@ -1541,7 +1601,8 @@ def make_handler(ctx: GatewayContext):
                 new_tok = ctx.create_memory_session(self.headers.get("User-Agent", ""), ip)
                 session = ctx.get_memory_session(new_tok)
                 secure_flag = "; Secure" if self._is_https() else ""
-                cookie = f"{SESSION_COOKIE_NAME}={new_tok}; Path=/; HttpOnly; SameSite=Lax{secure_flag}"
+                max_age = CLOUD_SESSION_TTL_HOURS * 3600
+                cookie = f"{SESSION_COOKIE_NAME}={new_tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure_flag}"
                 self._send_json(
                     200,
                     {
@@ -2488,7 +2549,7 @@ def make_handler(ctx: GatewayContext):
                     return
                 eid = ctx.dispatch_webhook_event(
                     "automation.event",
-                    {"type": "webhook_test", "webhook_id": wh["id"], "message": "Test event from ND WhatsApp Gateway V30"},
+                    {"type": "webhook_test", "webhook_id": wh["id"], "message": "Test event from ND WhatsApp Gateway V31"},
                 )
                 self._send_json(200, {"ok": True, "event_id": eid, "message": "Test webhook event dispatched asynchronously."})
                 return

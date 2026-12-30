@@ -18,7 +18,7 @@
   };
 
   const VIEW_META = {
-    dashboard: { title: "Dashboard", subtitle: "Live status, API metrics, and gateway health (V30)" },
+    dashboard: { title: "Dashboard", subtitle: "Live status, API metrics, and gateway health (V31)" },
     connection: { title: "WhatsApp Connection", subtitle: "Authorized QR-based WhatsApp Web session manager" },
     keys: { title: "API Key Management", subtitle: "Generate, regenerate, test, close, and revoke independent API keys" },
     applications: { title: "Applications", subtitle: "Create, edit, disable, or delete external projects like Naidu Nexus" },
@@ -66,7 +66,15 @@
     return `${s}s`;
   }
 
+  let _lastToastKey = "";
+  let _lastToastAt = 0;
   function toast(message, kind = "info") {
+    const key = `${kind}:${message}`;
+    const now = Date.now();
+    // Deduplicate identical toasts emitted within 4s (prevents polling toast spam)
+    if (key === _lastToastKey && now - _lastToastAt < 4000) return;
+    _lastToastKey = key;
+    _lastToastAt = now;
     const el = document.createElement("div");
     el.className = `toast ${kind}`;
     el.textContent = message;
@@ -134,6 +142,9 @@
     } else if (res.status === 401 && path.startsWith("/api/admin/") && !path.includes("/auth/")) {
       state.admin = null;
       showAuth();
+    } else if ((res.status === 0 || res.status === 502 || res.status === 503 || res.status === 504) && path.startsWith("/api/admin/") && !path.includes("/auth/") && !path.includes("/whatsapp/status")) {
+      // Do NOT kick user to login on temporary network/backend hiccups
+      toast(data.message || `Temporary backend error (HTTP ${res.status || "network"}).`, "err");
     }
     return { status: res.status, ok: res.ok && data.ok !== false, data };
   }
@@ -183,7 +194,12 @@
   }
 
   // ---- Modal ----
+  let _activeModalTimer = null;
   function openModal({ title, bodyHtml, footerHtml = "", wide = false, onMount = null }) {
+    if (_activeModalTimer) {
+      clearInterval(_activeModalTimer);
+      _activeModalTimer = null;
+    }
     $("#modal-title").textContent = title;
     $("#modal-body").innerHTML = bodyHtml;
     $("#modal-footer").innerHTML = footerHtml;
@@ -193,6 +209,10 @@
     if (onMount) onMount($("#modal-root"));
   }
   function closeModal() {
+    if (_activeModalTimer) {
+      clearInterval(_activeModalTimer);
+      _activeModalTimer = null;
+    }
     $("#modal-root").classList.add("hidden");
     const dlg = $(".modal-dialog", $("#modal-root"));
     if (dlg) dlg.classList.remove("modal-wide");
@@ -218,7 +238,7 @@
     if (errEl) errEl.classList.add("hidden");
 
     if (opts.requiresCloudSignin && isCloud) {
-      document.title = "ND WhatsApp Gateway V30 | Hosted Sign In";
+      document.title = "ND WhatsApp Gateway V31 | Hosted Sign In";
       if (cForm) cForm.classList.remove("hidden");
       if (rBtn) rBtn.classList.add("hidden");
       $("#auth-subtitle").textContent = message || "Sign in with the hosted vault passphrase configured for this Render deployment.";
@@ -227,7 +247,7 @@
 
     if (cForm) cForm.classList.add("hidden");
     if (rBtn) rBtn.classList.remove("hidden");
-    document.title = isCloud ? "ND WhatsApp Gateway V30 | Hosted Status" : "ND WhatsApp Gateway V30 | Locked";
+    document.title = isCloud ? "ND WhatsApp Gateway V31 | Hosted Status" : "ND WhatsApp Gateway V31 | Locked";
     const sub = $("#auth-subtitle");
     if (sub) {
       if (message) {
@@ -252,10 +272,13 @@
     }
   }
 
+  let _cloudLoginInFlight = false;
   const cloudLoginForm = $("#cloud-login-form");
   if (cloudLoginForm) {
     cloudLoginForm.addEventListener("submit", async (e) => {
       e.preventDefault();
+      if (_cloudLoginInFlight) return;
+      _cloudLoginInFlight = true;
       const errEl = $("#cloud-login-error");
       const btn = $("#cloud-login-submit");
       const input = $("#cloud-passphrase");
@@ -268,7 +291,7 @@
         const r = await api("/api/admin/auth/cloud-login", { method: "POST", body: { passphrase } });
         if (!r.ok) {
           if (errEl) {
-            errEl.textContent = r.data.message || "Sign-in failed.";
+            errEl.textContent = r.data.message || (r.status === 0 ? "Backend unreachable. Retry in a moment." : "Sign-in failed.");
             errEl.classList.remove("hidden");
           }
           return;
@@ -277,6 +300,7 @@
         state.admin = r.data.admin;
         showApp();
       } finally {
+        _cloudLoginInFlight = false;
         btn.disabled = false;
         btn.textContent = "Sign In";
       }
@@ -306,7 +330,7 @@
 
   function showApp() {
     const isCloud = state.mode === "cloud";
-    document.title = isCloud ? "ND WhatsApp Gateway V30 (Cloud) | Naidu Digital" : "ND WhatsApp Gateway V30 | Naidu Digital";
+    document.title = isCloud ? "ND WhatsApp Gateway V31 (Cloud) | Naidu Digital" : "ND WhatsApp Gateway V31 | Naidu Digital";
     $("#auth-screen").classList.add("hidden");
     $("#app-shell").classList.remove("hidden");
     const name = state.admin?.full_name || "Vault Owner";
@@ -649,19 +673,29 @@
       </div>
     `;
 
+    let _connectReqBusy = false;
     $("#btn-wa-connect").onclick = async () => {
+      if (_connectReqBusy) return;
+      _connectReqBusy = true;
       const btn = $("#btn-wa-connect");
       btn.disabled = true;
       btn.textContent = "Launching...";
-      const res = await api("/api/admin/whatsapp/connect", { method: "POST" });
-      btn.disabled = false;
-      btn.textContent = "Connect WhatsApp";
-      if (res.ok) {
-        updateWaIndicators(res.data.whatsapp);
-        renderConnectionPanels(res.data.whatsapp);
-        toast("Real WhatsApp Web session launch requested.", "info");
-      } else {
-        toast(res.data.message || "Failed to launch session.", "err");
+      try {
+        const res = await api("/api/admin/whatsapp/connect", { method: "POST" });
+        if (res.ok) {
+          updateWaIndicators(res.data.whatsapp);
+          renderConnectionPanels(res.data.whatsapp);
+          toast("Real WhatsApp Web session launch requested.", "info");
+        } else {
+          if (res.data && res.data.whatsapp) {
+            updateWaIndicators(res.data.whatsapp);
+            renderConnectionPanels(res.data.whatsapp);
+          }
+          toast(res.data.message || "Failed to launch session.", "err");
+        }
+      } finally {
+        _connectReqBusy = false;
+        btn.textContent = "Connect WhatsApp";
       }
     };
 
@@ -710,17 +744,18 @@
           <button class="btn btn-outline" id="m-wa-close">Close</button>
         `,
         onMount: () => {
-          const timer = setInterval(() => {
+          _activeModalTimer = setInterval(() => {
             const img = $("#live-wa-img");
             if (!img || $("#modal-root").classList.contains("hidden")) {
-              clearInterval(timer);
+              if (_activeModalTimer) { clearInterval(_activeModalTimer); _activeModalTimer = null; }
               return;
             }
             img.src = `/api/admin/whatsapp/preview?t=${Date.now()}`;
           }, 3000);
-          $("#m-wa-close").onclick = () => { clearInterval(timer); closeModal(); };
+          $("#m-wa-close").onclick = closeModal;
           $("#m-wa-refresh").onclick = () => {
-            $("#live-wa-img").src = `/api/admin/whatsapp/preview?t=${Date.now()}`;
+            const img = $("#live-wa-img");
+            if (img) img.src = `/api/admin/whatsapp/preview?t=${Date.now()}`;
           };
         },
       });
@@ -788,13 +823,29 @@
     $("#conn-stat-checked").textContent = fmtDate(wa.last_checked_at);
 
     const browsers = (wa.available_browsers || []).map((b) => b.channel).join(", ");
+    const workerTxt = wa.worker_alive ? "Alive" : "Idle";
+    const launchTxt = wa.browser_launch_state || "idle";
     $("#conn-browsers-list").textContent = wa.browser_engine_ready
-      ? `Playwright ready • Detected browsers: ${browsers}`
-      : "Playwright or Chrome/Edge not detected on this host.";
+      ? `Playwright ready • Browsers: ${browsers} • Worker: ${workerTxt} • Launch: ${launchTxt}`
+      : `Playwright/browser executable NOT detected • Worker: ${workerTxt}`;
 
     const errEl = $("#conn-error");
     if (wa.last_error) {
-      errEl.textContent = wa.last_error;
+      const cat = wa.last_error_category && wa.last_error_category !== "none" ? wa.last_error_category : "unknown";
+      const retryable = wa.last_error_retryable !== false;
+      const actionMap = {
+        browser_missing: "Install Playwright Chromium (or Chrome/Edge) on the host, then restart.",
+        profile_locked: "Wait a moment for the previous browser process to exit, then click Connect.",
+        profile_not_writable: "Check write permissions and persistent disk mount at /data.",
+        launch_failed: "Check server memory/logs and click Connect WhatsApp to retry.",
+        navigation_failed: "Check outbound internet access to web.whatsapp.com and click Connect WhatsApp.",
+        browser_closed: "The browser exited unexpectedly. Click Connect WhatsApp to relaunch.",
+        session_error: "Check Session Event Log and retry if needed.",
+      };
+      errEl.innerHTML = `
+        <div><strong>Error (${esc(cat)}):</strong> ${esc(wa.last_error)}</div>
+        <div class="small" style="margin-top:4px;"><strong>Retryable:</strong> ${retryable ? "Yes" : "No"} • <strong>Action:</strong> ${esc(actionMap[cat] || "Review logs and click Connect WhatsApp to retry.")}</div>
+      `;
       errEl.classList.remove("hidden");
     } else {
       errEl.classList.add("hidden");
@@ -867,7 +918,20 @@
           .join("")
       : `<div class="muted small">No events yet.</div>`;
 
-    $("#btn-wa-connect").disabled = ["connected", "starting", "launching", "browser_ready", "loading_whatsapp"].includes(st);
+    const connectBtn = $("#btn-wa-connect");
+    if (connectBtn) {
+      connectBtn.disabled = Boolean(wa.connect_in_flight) || [
+        "connected",
+        "starting",
+        "launching",
+        "browser_ready",
+        "loading_whatsapp",
+        "qr_ready",
+        "pairing_ready",
+        "authenticating",
+        "reconnecting",
+      ].includes(st);
+    }
     $("#btn-wa-disconnect").disabled = st === "disconnected" || st === "idle";
   }
 
@@ -2497,7 +2561,7 @@ Create a clean, reusable backend service module (sendMessage, sendPdf, sendInvoi
         <div class="card card-cream stack-sm">
           <div class="row-between">
             <div>
-              <div class="card-title">Encrypted Vault Status (V30)</div>
+              <div class="card-title">Encrypted Vault Status (V31)</div>
               <div class="small muted">All data lives inside your selected <strong>ND WhatsApp Gateway</strong> folder encrypted with <strong>AES-256-GCM + scrypt</strong>.</div>
             </div>
             <button type="button" id="vault-save-now-btn" class="btn btn-navy btn-sm">Save Encrypted Snapshot</button>

@@ -1,5 +1,34 @@
 # Changelog
 
+## V31 (3.1.0) — 2026-12-30 — Complete Master Repair & Reliability Upgrade (Source-Only)
+
+### Non-Negotiable Scope
+- **V28 EXE untouched:** `exe/NDWhatsAppGateway_v28.exe` was NOT modified, rebuilt, replaced, renamed, or deleted.
+
+### Hosted Authentication & Session Persistence (`config.py`, `database.py`, `server.py`, `app.py`)
+- Added `cloud_sessions` table inside the encrypted vault DB storing **SHA-256 hashed, expiring (24h default via `ND_CLOUD_SESSION_TTL_HOURS`), revocable** hosted browser sessions so Render restarts do not repeatedly log users out (never stores plaintext phrases or raw tokens).
+- Local desktop mode remains strictly ephemeral in-memory (`Max-Age` omitted) and locked on every launch.
+- Added periodic encrypted vault snapshot thread in cloud mode (`ND_SNAPSHOT_INTERVAL_SECONDS`, default `600s`) so changes survive sudden OOM/crash between clean shutdowns.
+- Purges expired cloud sessions on startup; mode-aware `410` error copy never mentions Windows dialogs on cloud deployments.
+- Added structured `retry_after_seconds` on `429` during `cloud-login`.
+
+### WhatsApp Browser Engine & Worker Hardening (`whatsapp_service.py`)
+- **Removed hardcoded outdated Windows `Chrome/131.0.0.0` user-agent** (and stealth flags) so Chromium uses its genuine matching OS & version UA.
+- **Real browser executable verification:** `detect_available_browser()` now verifies an actual executable binary exists inside Playwright cache directories (not just folder presence).
+- **Safe `SingletonLock` handling:** Checks live PID ownership encoded in Linux symlink target `<host>-<pid>` before deleting locks; checks `session_dir` writability and reports free disk MB.
+- **No orphaned processes on failed launch/navigation:** Calls `close_browser()` on launch/navigation exceptions; adds bounded retry with exponential backoff (2 attempts, 2s backoff) on navigation failures.
+- **Single-flight `connect()` & clean `shutdown()`:** `_connect_inflight` prevents duplicate launches; `shutdown()` joins worker cleanly and unblocks queued callers.
+- **Hysteresis & secret redaction:** Requires 2 consecutive missed live-auth checks before moving `connected` → `reconnecting`; applies `redact_secrets()` to all error/event strings; tracks `browser_launch_state`, `last_error_category`, `last_error_retryable`, `worker_alive`, and `connect_attempts`.
+- Added safe non-secret diagnostics endpoint `GET /api/diagnostics` (alias `/api/health/diagnostics`) and `worker_alive` on `/api/health`.
+
+### Frontend Reliability & Error UX (`static/app.js`, `static/index.html`)
+- Added `_cloudLoginInFlight` single-flight sign-in guard and `_connectReqBusy` guard.
+- Added 4s toast deduplication so polling never spams repeated toasts.
+- Tracked & cleared live preview modal timer inside `closeModal()` to prevent duplicate intervals.
+- Disabled `#btn-wa-connect` across all active/in-progress states (`starting`, `launching`, `browser_ready`, `loading_whatsapp`, `qr_ready`, `pairing_ready`, `authenticating`, `reconnecting`, `connected`).
+- Structured connection error panel displaying failure category, retryability, and recommended action.
+- Temporary `502`/`503`/`504` / network errors (`status === 0`) no longer kick users to the login screen.
+
 ## V30 (3.0.0) — 2026-12-29 — Source-Only Security & Encrypted Vault Repair
 
 ### Render / Cloud Startup & Logout Isolation Patch
