@@ -757,6 +757,7 @@
         if (res.ok) {
           updateWaIndicators(res.data.whatsapp);
           renderConnectionPanels(res.data.whatsapp);
+          startWaPoll();
           toast("Real WhatsApp Web session launch requested.", "info");
         } else {
           if (res.data && res.data.whatsapp) {
@@ -904,6 +905,7 @@
 
     const errEl = $("#conn-error");
     if (wa.last_error) {
+      delete errEl.dataset.pollWarn;
       const cat = wa.last_error_category && wa.last_error_category !== "none" ? wa.last_error_category : "unknown";
       const retryable = wa.last_error_retryable !== false;
       const actionMap = {
@@ -914,10 +916,14 @@
         profile_not_writable: "Check write permissions and persistent disk mount at /data.",
         launch_failed: "Check server memory/logs and click Connect WhatsApp to retry.",
         network_unavailable: "Outbound DNS/TCP:443 to web.whatsapp.com failed. Check server internet access.",
+        dns_failed: "DNS lookup for web.whatsapp.com failed. Check network/DNS settings and retry.",
         whatsapp_load_timeout: "Timed out loading web.whatsapp.com. Check network speed/RAM and retry.",
         navigation_failed: "Check outbound internet access to web.whatsapp.com and click Connect WhatsApp.",
         browser_closed: "The browser exited unexpectedly. Click Connect WhatsApp to relaunch.",
-        auth_stuck_timeout: "Authentication timed out without loading chats. Click Live Browser Preview to inspect, then click Auto-Solve / Heal (keeps saved session).",
+        worker_crashed: "The browser worker exited unexpectedly. Click Connect WhatsApp to restart.",
+        worker_start_failed: "Could not start the browser worker thread. Check server resources and retry.",
+        auth_stuck_timeout: "Authentication timed out without loading chats. Click Preview Live WhatsApp to inspect, then click Auto-Solve / Heal (keeps saved session).",
+        qr_load_timeout: "WhatsApp Web did not display a QR code in time. Click Preview Live WhatsApp to inspect, then click Auto-Solve / Heal or Connect WhatsApp.",
         session_error: "Check Session Event Log and retry if needed.",
       };
       errEl.innerHTML = `
@@ -925,12 +931,12 @@
         <div class="small" style="margin-top:4px;"><strong>Retryable:</strong> ${retryable ? "Yes" : "No"} • <strong>Action:</strong> ${esc(actionMap[cat] || "Review logs and click Connect WhatsApp to retry.")}</div>
       `;
       errEl.classList.remove("hidden");
-    } else {
+    } else if (errEl.dataset.pollWarn !== "1") {
       errEl.classList.add("hidden");
     }
 
     const stage = $("#conn-qr-stage");
-    if (st === "connected") {
+    if (st === "connected" && authSt === "connected") {
       stage.innerHTML = `
         <div style="font-size:42px; color:var(--ok);">&#10003;</div>
         <div style="font-weight:700; font-size:16px; color:var(--navy-900);">WhatsApp Web Authenticated &amp; Connected</div>
@@ -984,13 +990,13 @@
         `startup:${sigs.has_full_startup_loader ? "yes" : "no"}`,
         `progress:${sigs.has_progress_bar ? "yes" : "no"}`,
       ].join(" • ");
-      const showHelp = elapsed >= 30 || ["qr_scanned", "authenticating", "syncing"].includes(authSt);
+      const showHelp = elapsed >= 20 || ["qr_scanned", "authenticating", "syncing", "loading"].includes(authSt);
       stage.innerHTML = `
         <div class="pill pill-warn">${esc(authSt.replace(/_/g, " ").toUpperCase())}${elapsed > 0 ? ` (${elapsed}s)` : ""}</div>
         <div style="font-weight:600; color:var(--navy-900);">${esc(label)}</div>
         <div class="muted small">Fetching authentic state directly from web.whatsapp.com. State updates automatically without stale overwrites.</div>
         ${showHelp ? `<div class="small mono muted" style="margin-top:6px;">${esc(sigParts)}</div>` : ""}
-        ${elapsed >= 45 ? `<div class="small" style="margin-top:6px; color:var(--warn, #9a6700);">Taking longer than usual — click <strong>View Live Preview</strong> to inspect the browser screen, or <strong>Auto-Solve / Heal</strong> to safely reload after 60s.</div>` : ""}
+        ${elapsed >= 45 ? `<div class="small" style="margin-top:6px; color:var(--warn, #9a6700);">Taking longer than usual — click <strong>Preview Live WhatsApp</strong> to inspect the browser screen, or <strong>Auto-Solve / Heal</strong> to safely reload after 60s.</div>` : ""}
       `;
     } else if (authSt === "logged_out") {
       stage.innerHTML = `
@@ -1028,8 +1034,9 @@
 
     const connectBtn = $("#btn-wa-connect");
     if (connectBtn) {
-      const stuckAuth = st === "authenticating" && Number(wa.auth_elapsed_seconds || 0) >= 90;
-      connectBtn.disabled = Boolean(wa.connect_in_flight) || (!stuckAuth && [
+      const stuck = (st === "authenticating" || st === "loading_whatsapp") && Number(wa.auth_elapsed_seconds || 0) >= 90;
+      const workerDead = wa.worker_alive === false;
+      connectBtn.disabled = Boolean(wa.connect_in_flight) || (!stuck && !workerDead && [
         "connected",
         "starting",
         "launching",

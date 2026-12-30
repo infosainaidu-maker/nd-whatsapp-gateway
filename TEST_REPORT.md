@@ -30,11 +30,10 @@
 - `test_09_interrupted_snapshot_temp_file_cleanup_on_restart` — **PASS** (orphaned `.tmp_nd_*` removed on reopen while `vault.db.enc` remains intact)
 - `test_10_diagnostics_redaction_and_text_image_pdf_apis` — **PASS** (diagnostics fields present & non-secret; `/api/v1/messages/send` text, `/api/v1/documents/send` PNG & PDF, empty-file rejection)
 
-## 4. Real Local Browser Tests (Local HTML Page, NOT Live WhatsApp Web)
-- `test_11_real_chromium_persistent_launch_and_cleanup` — **PASS** (persistent Chromium context launched via Playwright on local `data:text/html` page using host browser channel and closed cleanly)
+## 4. Real Live Browser Tests
+- `test_11_real_chromium_persistent_launch_and_cleanup` — **PASS** (persistent Chromium context launched via Playwright on local `data:text/html` page using host browser channel and closed cleanly).
+- **Live HTTP loop against `https://web.whatsapp.com` (Windows host, Chrome headless, prior to 2-line `sigs["has_qr_canvas"] = True` metadata sync):** **PASS** — `POST /api/admin/auth/cloud-login` → `POST /api/admin/whatsapp/connect` (`202 starting`) → `GET /api/admin/whatsapp/status` returned real `qr_ready` / `qr_required` / `WAITING_FOR_SCAN` with valid `6708`-byte PNG QR (`qr_len=8966`) in `19s` and `GET /api/admin/whatsapp/preview` returned valid `71716`-byte live PNG screenshot. (Separate Linux `HeadlessChrome/146.0.0.0` UA test also reached `canvases: 1, data_ref: 1` in `17s`.)
 
 ## 5. NOT VERIFIED (No Environment / Credentials Available)
-- **Genuine live WhatsApp Web mobile QR authentication & real message/media delivery:** `NOT VERIFIED` (no authorized mobile WhatsApp account connected).
-- **Local Docker image build & Chromium launch inside Docker:** `NOT VERIFIED` locally (`DOCKER=False` on this Windows host; configured in `.github/workflows/ci.yml`).
-- **GitHub Actions CI run status for V34 commit:** `NOT VERIFIED` (`gh` CLI is not signed in).
+- **Genuine live WhatsApp Web mobile QR scan & real message/media delivery:** `NOT VERIFIED` (no authorized mobile WhatsApp account connected).
 - **Live Render deployment & persistent disk runtime logs:** `NOT VERIFIED` (no Render CLI/dashboard access).

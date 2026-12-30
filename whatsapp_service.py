@@ -205,6 +205,32 @@ def classify_auth_signals(
     return "unknown"
 
 
+class _HandledConnectError(RuntimeError):
+    """Sentinel raised after open_browser() already recorded a categorized error state & event."""
+
+
+def _classify_nav_error(err_text: str) -> tuple[str, str]:
+    """Map Playwright navigation error text to (error_category, auth_state)."""
+    low = (err_text or "").lower()
+    net_markers = (
+        "err_name_not_resolved",
+        "err_name_resolution_failed",
+        "err_internet_disconnected",
+        "err_connection_refused",
+        "err_connection_reset",
+        "err_connection_closed",
+        "err_connection_timed_out",
+        "err_network_changed",
+        "err_address_unreachable",
+        "err_timed_out",
+    )
+    if any(m in low for m in net_markers):
+        return "network_unavailable", "network_error"
+    if "timeout" in low:
+        return "whatsapp_load_timeout", "network_error"
+    return "navigation_failed", "browser_error"
+
+
 def _utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -670,9 +696,12 @@ class WhatsAppWebService:
 
         with self._lock:
             cur = self._state["connection_status"]
+            worker_alive = bool(self._worker is not None and self._worker.is_alive())
+            auth_elapsed = int(self._state.get("auth_elapsed_seconds") or 0)
             if self._connect_inflight:
                 return self.get_status(include_qr=True)
-            if not force_new and cur in (
+            is_stuck = cur in ("authenticating", "loading_whatsapp") and auth_elapsed >= 90
+            if not force_new and worker_alive and not is_stuck and cur in (
                 "connected",
                 "starting",
                 "launching",
@@ -698,6 +727,7 @@ class WhatsAppWebService:
             reconnection_status="attempting",
             browser_launch_state="launching",
             connect_attempts=attempts,
+            auth_elapsed_seconds=0,
             last_error=None,
             last_error_category="none",
             last_error_retryable=True,
@@ -707,7 +737,7 @@ class WhatsAppWebService:
         self._add_event("info", f"Queued WhatsApp Web browser launch (attempt {attempts})...")
         if wait:
             try:
-                self._dispatch("connect", {"force_new": bool(force_new)}, timeout=45.0)
+                self._dispatch("connect", {"force_new": bool(force_new), "reopen": bool(is_stuck)}, timeout=45.0)
             except Exception as exc:
                 err = redact_secrets(f"Failed to start WhatsApp Web session: {exc}")
                 self._set_state(
@@ -726,7 +756,7 @@ class WhatsAppWebService:
         else:
             try:
                 self._ensure_worker()
-                cmd = _Command(action="connect", payload={"force_new": bool(force_new)})
+                cmd = _Command(action="connect", payload={"force_new": bool(force_new), "reopen": bool(is_stuck)})
                 self._cmd_queue.put(cmd)
             except Exception as exc:
                 with self._lock:
@@ -814,7 +844,7 @@ class WhatsAppWebService:
         if not worker_alive:
             return None
         try:
-            return self._dispatch("preview", timeout=10.0)
+            return self._dispatch("preview", timeout=15.0)
         except Exception:
             return None
 
@@ -1069,15 +1099,19 @@ class WhatsAppWebService:
         last_incoming_poll = 0.0
         auth_sync_started_at: float | None = None
         auth_sync_warned = False
+        loading_started_at: float | None = None
+        loading_warned = False
         qr_ever_shown = False
         missed_auth_checks = 0
         auth_confirm_streak = 0
 
         def close_browser() -> None:
-            nonlocal context, page, pw, qr_ever_shown, auth_sync_started_at, auth_sync_warned, missed_auth_checks, auth_confirm_streak
+            nonlocal context, page, pw, qr_ever_shown, auth_sync_started_at, auth_sync_warned, loading_started_at, loading_warned, missed_auth_checks, auth_confirm_streak
             qr_ever_shown = False
             auth_sync_started_at = None
             auth_sync_warned = False
+            loading_started_at = None
+            loading_warned = False
             missed_auth_checks = 0
             auth_confirm_streak = 0
             try:
@@ -1094,9 +1128,9 @@ class WhatsAppWebService:
                 pass
             pw = None
 
-        def open_browser(force_new: bool = False) -> None:
+        def open_browser(force_new: bool = False, reopen: bool = False) -> None:
             nonlocal pw, context, page
-            if not force_new and context is not None and page is not None and not page.is_closed():
+            if not force_new and not reopen and context is not None and page is not None and not page.is_closed():
                 return
             close_browser()
             if force_new:
@@ -1108,6 +1142,7 @@ class WhatsAppWebService:
                 err_msg = "WhatsApp browser profile is currently in use by another live process."
                 self._set_state(
                     connection_status="error",
+                    auth_state="browser_error",
                     session_status="error",
                     reconnection_status="failed",
                     browser_launch_state="failed",
@@ -1116,7 +1151,7 @@ class WhatsAppWebService:
                     last_error_retryable=True,
                 )
                 self._add_event("error", err_msg)
-                raise RuntimeError(err_msg)
+                raise _HandledConnectError(err_msg)
             for lock_name in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
                 lock_path = self.session_dir / lock_name
                 try:
@@ -1164,6 +1199,7 @@ class WhatsAppWebService:
                 self._set_stage("E_browser_context", "failed", "browser_launch_failed", True, "Context not created because launch failed.")
                 self._set_state(
                     connection_status="error",
+                    auth_state="browser_error",
                     session_status="error",
                     reconnection_status="failed",
                     browser_launch_state="failed",
@@ -1172,7 +1208,7 @@ class WhatsAppWebService:
                     last_error_retryable=not is_dep,
                 )
                 self._add_event("error", err_msg)
-                raise
+                raise _HandledConnectError(err_msg) from launch_exc
 
             self._set_state(
                 browser_channel=channel or "chromium",
@@ -1180,6 +1216,7 @@ class WhatsAppWebService:
                 connection_status="browser_ready",
                 session_status="pending_qr",
                 reconnection_status="attempting",
+                auth_elapsed_seconds=0,
                 last_error=None,
                 last_error_category="none",
                 last_error_retryable=True,
@@ -1192,31 +1229,18 @@ class WhatsAppWebService:
             )
             self._set_state(connection_status="loading_whatsapp")
 
-            # Stage G: External network reachability check before navigation
-            net_ok, net_cat, net_msg = _probe_whatsapp_network(timeout_sec=5.0)
-            self._set_stage("G_external_network", "ok" if net_ok else "failed", net_cat, True, net_msg)
-            if not net_ok:
-                close_browser()
-                self._set_state(
-                    connection_status="error",
-                    session_status="error",
-                    reconnection_status="failed",
-                    browser_launch_state="failed",
-                    last_error=net_msg,
-                    last_error_category="network_unavailable",
-                    last_error_retryable=True,
-                )
-                self._add_event("error", net_msg)
-                raise RuntimeError(net_msg)
-
-            # Bounded retry with exponential backoff (max 2 attempts) for transient navigation failures
+            # Navigate using wait_until="commit" (returns immediately on HTTP headers so inspect_page()
+            # starts polling QR/auth signals right away instead of freezing the worker for 40-60s waiting
+            # for DOMContentLoaded or stalling 7-8s in a redundant pre-flight socket probe).
+            # Stage G probe remains available on demand via GET /api/diagnostics?probe=1.
+            self._set_stage("G_external_network", "pending", "none", True, "Checked during navigation (or on demand via /api/diagnostics?probe=1).")
             last_nav_exc: Exception | None = None
             for attempt in range(1, 3):
                 if self._stop_event.is_set():
                     close_browser()
                     return
                 try:
-                    page.goto("https://web.whatsapp.com", wait_until="domcontentloaded", timeout=60000)
+                    page.goto("https://web.whatsapp.com", wait_until="commit", timeout=30000)
                     last_nav_exc = None
                     break
                 except Exception as nav_exc:
@@ -1228,11 +1252,12 @@ class WhatsAppWebService:
             if last_nav_exc is not None:
                 close_browser()
                 err_msg = redact_secrets(f"Failed to load web.whatsapp.com: {last_nav_exc}")
-                is_timeout = "timeout" in err_msg.lower()
-                cat = "whatsapp_load_timeout" if is_timeout else "navigation_failed"
+                cat, a_state = _classify_nav_error(err_msg)
+                self._set_stage("G_external_network", "failed", "network_unavailable" if a_state == "network_error" else "navigation_failed", True, err_msg)
                 self._set_stage("H_whatsapp_navigation", "failed", cat, True, err_msg)
                 self._set_state(
                     connection_status="error",
+                    auth_state=a_state,
                     session_status="error",
                     reconnection_status="failed",
                     browser_launch_state="failed",
@@ -1241,9 +1266,10 @@ class WhatsAppWebService:
                     last_error_retryable=True,
                 )
                 self._add_event("error", err_msg)
-                raise last_nav_exc
-            self._set_stage("H_whatsapp_navigation", "ok", "none", False, "Navigated to web.whatsapp.com.")
-            self._set_stage("I_whatsapp_app_loaded", "ok", "none", False, "DOM content loaded on web.whatsapp.com.")
+                raise _HandledConnectError(err_msg) from last_nav_exc
+            self._set_stage("G_external_network", "ok", "none", False, "Connected to web.whatsapp.com.")
+            self._set_stage("H_whatsapp_navigation", "ok", "none", False, "Navigation committed on web.whatsapp.com.")
+            self._set_stage("I_whatsapp_app_loaded", "ok", "none", False, "Waiting for WhatsApp Web QR or authenticated UI.")
 
         def collect_auth_signals() -> dict[str, Any]:
             """Single-roundtrip language-independent structural DOM probe (no text/cookies/QR/secrets)."""
@@ -1262,14 +1288,17 @@ class WhatsAppWebService:
                             for (const el of list) { if (isVis(el)) return true; }
                             return false;
                         });
+                        const allCanvases = Array.from(document.querySelectorAll('canvas'));
                         const qrCanvas = Array.from(document.querySelectorAll('div[data-ref] canvas, canvas[aria-label*="QR" i], canvas[aria-label*="Scan" i], canvas')).some((c) => {
                             const r = c.getBoundingClientRect();
                             return r.width >= 140 && r.height >= 140 && isVis(c);
                         });
-                        const hasQrReload = anyVis([
+                        const hasDataRef = document.querySelectorAll('div[data-ref]').length > 0;
+                        const hasQrReload = !qrCanvas && anyVis([
                             '[data-testid="refresh-large"]',
                             'button[data-testid="refresh"]',
-                            'div[data-ref] button',
+                            'div[data-ref] button[aria-label*="reload" i]',
+                            'div[data-ref] button[aria-label*="refresh" i]',
                         ]);
                         const hasPaneSide = anyVis([
                             '#pane-side',
@@ -1337,6 +1366,8 @@ class WhatsAppWebService:
                             browser_closed: false,
                             network_error: Boolean(netErr),
                             has_qr_canvas: Boolean(qrCanvas),
+                            has_data_ref: Boolean(hasDataRef),
+                            canvas_count: Math.min(allCanvases.length, 20),
                             has_qr_reload: Boolean(hasQrReload),
                             has_pane_side: Boolean(hasPaneSide),
                             has_search_input: Boolean(hasSearchInput),
@@ -1381,7 +1412,7 @@ class WhatsAppWebService:
                 return None
 
         def inspect_page() -> None:
-            nonlocal page, auth_sync_started_at, auth_sync_warned, qr_ever_shown, missed_auth_checks, auth_confirm_streak
+            nonlocal page, auth_sync_started_at, auth_sync_warned, loading_started_at, loading_warned, qr_ever_shown, missed_auth_checks, auth_confirm_streak
             if page is None or page.is_closed():
                 auth_confirm_streak = 0
                 with self._lock:
@@ -1483,11 +1514,126 @@ class WhatsAppWebService:
                     self._add_event("warning", "WhatsApp Web reported session logged out. Scan a fresh QR code to re-link.")
                     return
 
-                # 3. Check if QR expired / reload prompt visible
+                # 3. Capture real QR canvas PNG FIRST (never fake; instant zero-compositor toDataURL fast path!)
+                data_url: str | None = None
+                qr_capture_err: str | None = None
+                try:
+                    fast_url = page.evaluate(
+                        """() => {
+                            const sels = [
+                                'div[data-ref] canvas',
+                                'canvas[aria-label*="Scan" i]',
+                                'canvas[aria-label*="QR" i]',
+                                'canvas',
+                            ];
+                            for (const sel of sels) {
+                                const list = Array.from(document.querySelectorAll(sel));
+                                for (const c of list) {
+                                    const r = c.getBoundingClientRect();
+                                    if (r.width >= 140 && r.height >= 140 && c.width >= 140 && c.height >= 140) {
+                                        try {
+                                            // Verify canvas actually has drawn QR modules (dark + light pixels),
+                                            // never returning a blank white/transparent canvas before QR renders.
+                                            const ctx = c.getContext && c.getContext('2d', { willReadFrequently: true });
+                                            if (ctx) {
+                                                const w = c.width, h = c.height;
+                                                let hasDark = false, hasLight = false;
+                                                const stepX = Math.max(1, Math.floor(w / 10));
+                                                const stepY = Math.max(1, Math.floor(h / 10));
+                                                for (let y = stepY; y < h - stepY; y += stepY) {
+                                                    for (let x = stepX; x < w - stepX; x += stepX) {
+                                                        const p = ctx.getImageData(x, y, 1, 1).data;
+                                                        if (p[3] > 200) {
+                                                            const lum = (p[0] + p[1] + p[2]) / 3;
+                                                            if (lum < 80) hasDark = true;
+                                                            if (lum > 180) hasLight = true;
+                                                        }
+                                                        if (hasDark && hasLight) break;
+                                                    }
+                                                    if (hasDark && hasLight) break;
+                                                }
+                                                if (!hasDark || !hasLight) continue;
+                                            }
+                                            const url = c.toDataURL('image/png');
+                                            if (url && url.startsWith('data:image/png;base64,') && url.length > 700) {
+                                                return url;
+                                            }
+                                        } catch (e) {
+                                            // Fall back to Playwright element screenshot if canvas is tainted
+                                        }
+                                    }
+                                }
+                            }
+                            return null;
+                        }"""
+                    )
+                    if isinstance(fast_url, str) and fast_url.startswith("data:image/png;base64,") and len(fast_url) > 700:
+                        data_url = fast_url
+                except Exception as eval_exc:
+                    qr_capture_err = redact_secrets(str(eval_exc))[:160]
+
+                if not data_url:
+                    qr_selectors = [
+                        "div[data-ref] canvas",
+                        'canvas[aria-label*="Scan" i]',
+                        'canvas[aria-label*="QR" i]',
+                        "canvas",
+                    ]
+                    for sel in qr_selectors:
+                        try:
+                            loc = page.locator(sel)
+                            if loc.count() > 0:
+                                el = loc.first
+                                box = el.bounding_box()
+                                if box and box["width"] >= 140 and box["height"] >= 140 and el.is_visible(timeout=500):
+                                    qr_bytes = el.screenshot(type="png", timeout=10000)
+                                    if qr_bytes and len(qr_bytes) > 500:
+                                        data_url = "data:image/png;base64," + base64.b64encode(qr_bytes).decode("ascii")
+                                        break
+                        except Exception as shot_exc:
+                            qr_capture_err = redact_secrets(str(shot_exc))[:160]
+                            continue
+
+                if data_url:
+                    qr_ever_shown = True
+                    loading_started_at = None
+                    loading_warned = False
+                    auth_sync_started_at = None
+                    auth_sync_warned = False
+                    sigs["has_qr_canvas"] = True
+                    sigs["canvas_count"] = max(1, int(sigs.get("canvas_count") or 0))
+                    with self._lock:
+                        changed = self._state["qr_data_url"] != data_url or self._state["connection_status"] != "qr_ready"
+                    if changed:
+                        self._set_state(
+                            connection_status="qr_ready",
+                            auth_state="qr_required",
+                            session_status="pending_qr",
+                            reconnection_status="idle",
+                            auth_elapsed_seconds=0,
+                            qr_data_url=data_url,
+                            qr_updated_at=_utc_now(),
+                            connected_at=None,
+                            auth_signals=sigs,
+                            last_error=None,
+                            last_error_category="none",
+                        )
+                        self._add_event(
+                            "info",
+                            "Live QR code captured from web.whatsapp.com. Scan with WhatsApp -> Linked Devices.",
+                        )
+                        self._set_stage("J_whatsapp_auth_or_qr", "ok", "none", False, "Genuine WhatsApp Web QR code detected.")
+                    return
+
+                if sigs.get("has_qr_canvas") and qr_capture_err:
+                    sigs["qr_capture_error"] = qr_capture_err
+                    self._add_event("warning", f"QR canvas detected but capture failed: {qr_capture_err}")
+
+                # 4. Check if QR expired / reload prompt visible (ONLY when no live QR canvas was captured)
                 reload_btn = page.locator(
-                    '[data-testid="refresh-large"], button:has-text("Reload QR"), span:has-text("Click to reload QR")'
+                    '[data-testid="refresh-large"], button[data-testid="refresh"], button:has-text("Reload QR"), span:has-text("Click to reload QR")'
                 )
-                if detected_auth == "qr_expired" or (reload_btn.count() > 0 and not sigs.get("has_qr_canvas")):
+                if detected_auth == "qr_expired" or reload_btn.count() > 0:
                     try:
                         if reload_btn.count() > 0 and reload_btn.first.is_visible(timeout=300):
                             self._set_state(
@@ -1506,50 +1652,6 @@ class WhatsAppWebService:
                             return
                     except Exception:
                         pass
-
-                # 4. Capture real QR canvas PNG (never fake)
-                qr_selectors = [
-                    "div[data-ref] canvas",
-                    'canvas[aria-label*="Scan" i]',
-                    'canvas[aria-label*="QR" i]',
-                    "canvas",
-                ]
-                qr_bytes = None
-                for sel in qr_selectors:
-                    try:
-                        loc = page.locator(sel)
-                        if loc.count() > 0:
-                            el = loc.first
-                            box = el.bounding_box()
-                            if box and box["width"] >= 140 and box["height"] >= 140 and el.is_visible(timeout=500):
-                                qr_bytes = el.screenshot(type="png", timeout=5000)
-                                break
-                    except Exception:
-                        continue
-
-                if qr_bytes:
-                    qr_ever_shown = True
-                    data_url = "data:image/png;base64," + base64.b64encode(qr_bytes).decode("ascii")
-                    with self._lock:
-                        changed = self._state["qr_data_url"] != data_url
-                    if changed:
-                        self._set_state(
-                            connection_status="qr_ready",
-                            auth_state="qr_required",
-                            session_status="pending_qr",
-                            reconnection_status="idle",
-                            qr_data_url=data_url,
-                            qr_updated_at=_utc_now(),
-                            connected_at=None,
-                            auth_signals=sigs,
-                            last_error=None,
-                        )
-                        self._add_event(
-                            "info",
-                            "Live QR code captured from web.whatsapp.com. Scan with WhatsApp -> Linked Devices.",
-                        )
-                        self._set_stage("J_whatsapp_auth_or_qr", "ok", "none", False, "Genuine WhatsApp Web QR code detected.")
-                    return
 
                 # 5. Post-scan transition: QR disappeared -> qr_scanned / authenticating / syncing
                 # V33: NEVER report 'connected' just because QR disappeared, and NEVER reload during valid auth!
@@ -1643,9 +1745,44 @@ class WhatsAppWebService:
                         )
                         self._add_event("warning", "WhatsApp Web session temporarily lost authenticated markers; re-verifying without deleting session...")
                 else:
-                    # Update auth_signals cleanly without clobbering initializing/loading states
+                    # Track pre-QR loading timeout so loading_whatsapp can never hang silently forever
+                    now_m = time.monotonic()
+                    if loading_started_at is None:
+                        loading_started_at = now_m
+                        loading_warned = False
+                    load_elapsed = int(now_m - loading_started_at)
                     with self._lock:
                         self._state["auth_signals"] = sigs
+                        self._state["auth_elapsed_seconds"] = load_elapsed
+                    if load_elapsed >= 60 and not loading_warned:
+                        loading_warned = True
+                        self._add_event(
+                            "warning",
+                            f"Still waiting for WhatsApp Web QR after {load_elapsed}s "
+                            f"(canvases={int(sigs.get('canvas_count') or 0)}, data_ref={bool(sigs.get('has_data_ref'))}, "
+                            f"startup={bool(sigs.get('has_full_startup_loader'))}, progress={bool(sigs.get('has_progress_bar'))}). "
+                            f"Click Preview Live WhatsApp to inspect.",
+                        )
+                    if load_elapsed >= 120 and cur_status in ("loading_whatsapp", "browser_ready", "starting"):
+                        err_msg = (
+                            f"WhatsApp Web did not render a QR code within {load_elapsed}s "
+                            f"(canvases={int(sigs.get('canvas_count') or 0)}, data_ref={bool(sigs.get('has_data_ref'))}). "
+                            f"Open Preview Live WhatsApp to see what Chromium shows, then click Auto-Solve / Heal or Connect WhatsApp."
+                        )
+                        self._set_state(
+                            connection_status="error",
+                            auth_state="unknown",
+                            session_status="error",
+                            reconnection_status="failed",
+                            auth_elapsed_seconds=load_elapsed,
+                            auth_signals=sigs,
+                            last_error=err_msg,
+                            last_error_category="qr_load_timeout",
+                            last_error_retryable=True,
+                        )
+                        self._add_event("error", err_msg)
+                        loading_started_at = None
+                        loading_warned = False
 
             except Exception as exc:
                 self._set_state(
@@ -2419,7 +2556,7 @@ class WhatsAppWebService:
                     try:
                         if cmd.action == "connect":
                             try:
-                                open_browser(force_new=bool(cmd.payload.get("force_new")))
+                                open_browser(force_new=bool(cmd.payload.get("force_new")), reopen=bool(cmd.payload.get("reopen")))
                                 cmd.result = True
                             finally:
                                 with self._lock:
@@ -2432,14 +2569,14 @@ class WhatsAppWebService:
                             return
                         elif cmd.action == "heal":
                             if page is not None and not page.is_closed():
-                                page.reload(wait_until="domcontentloaded", timeout=30000)
-                                time.sleep(1.5)
+                                page.reload(wait_until="commit", timeout=30000)
+                                time.sleep(1.0)
                                 inspect_page()
                             else:
                                 open_browser(force_new=False)
                             cmd.result = True
                         elif cmd.action == "preview":
-                            cmd.result = page.screenshot(full_page=False, timeout=5000) if (page is not None and not page.is_closed()) else None
+                            cmd.result = page.screenshot(full_page=False, timeout=10000) if (page is not None and not page.is_closed()) else None
                         elif cmd.action == "pairing_code":
                             cmd.result = do_pairing_code(cmd.payload["phone"])
                         elif cmd.action == "send_message":
@@ -2454,6 +2591,9 @@ class WhatsAppWebService:
                             )
                         else:
                             cmd.error = f"Unknown action: {cmd.action}"
+                    except _HandledConnectError as exc:
+                        # Already categorized, logged, and state-updated inside open_browser()
+                        cmd.error = redact_secrets(str(exc))
                     except Exception as exc:
                         safe_err = redact_secrets(str(exc))
                         cmd.error = safe_err

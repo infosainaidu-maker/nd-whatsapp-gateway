@@ -35,6 +35,7 @@ from server import GatewayContext, SessionPersistenceError, make_handler
 from vault_manager import EncryptedVault
 from whatsapp_service import (
     WhatsAppWebService,
+    _classify_nav_error,
     _get_playwright_version,
     auth_state_to_stage,
     classify_auth_signals,
@@ -753,6 +754,36 @@ class V34TargetedRegressionTests(unittest.TestCase):
             wa._set_state(connection_status="authenticating", auth_state="authenticating", auth_elapsed_seconds=75)
             wa.heal_session()
             self.assertEqual(dispatched, ["heal"])
+
+    def test_17_nav_error_classification_and_stuck_loading_connect_recovery(self) -> None:
+        self.assertEqual(_classify_nav_error("Page.goto: net::ERR_NAME_NOT_RESOLVED"), ("network_unavailable", "network_error"))
+        self.assertEqual(_classify_nav_error("Page.goto: net::ERR_INTERNET_DISCONNECTED"), ("network_unavailable", "network_error"))
+        self.assertEqual(_classify_nav_error("Page.goto: net::ERR_TIMED_OUT"), ("network_unavailable", "network_error"))
+        self.assertEqual(_classify_nav_error("Page.goto: Timeout 30000ms exceeded"), ("whatsapp_load_timeout", "network_error"))
+        self.assertEqual(_classify_nav_error("Unexpected crash"), ("navigation_failed", "browser_error"))
+
+        # Stuck loading_whatsapp >= 90s must allow connect() to re-queue with reopen=True
+        class _AliveWorker:
+            def is_alive(self) -> bool:
+                return True
+
+        with tempfile.TemporaryDirectory() as td:
+            wa = WhatsAppWebService(session_dir=pathlib.Path(td))
+            wa._env_info = {"playwright_installed": True, "browsers": [{"channel": "chrome", "path": "mock"}], "ready": True}
+            wa._worker = _AliveWorker()  # type: ignore[assignment]
+            wa._ensure_worker = lambda: None  # type: ignore[method-assign]
+            import whatsapp_service as _ws
+            orig_detect = _ws.detect_available_browser
+            _ws.detect_available_browser = lambda: {"playwright_installed": True, "browsers": [{"channel": "chrome", "path": "mock"}], "ready": True}
+            try:
+                wa._set_state(connection_status="loading_whatsapp", auth_state="loading", auth_elapsed_seconds=95)
+                wa.connect(force_new=False, wait=False)
+                cmd = wa._cmd_queue.get_nowait()
+                self.assertEqual(cmd.action, "connect")
+                self.assertTrue(cmd.payload.get("reopen"))
+                self.assertEqual(wa.get_status()["auth_elapsed_seconds"], 0)
+            finally:
+                _ws.detect_available_browser = orig_detect
 
 
 if __name__ == "__main__":
